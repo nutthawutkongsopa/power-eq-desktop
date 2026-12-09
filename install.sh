@@ -42,6 +42,9 @@ install -Dm644 "$tmp/power-eq.svg" "$DATA/icons/hicolor/scalable/apps/power-eq.s
 sed "s|@BIN@|$BIN|" "$tmp/power-eq.desktop" > "$tmp/power-eq.desktop.out"
 install -Dm644 "$tmp/power-eq.desktop.out" "$DATA/applications/power-eq.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
+# KDE matches windows to apps through its own cache; without this the taskbar shows a guessed icon.
+for k in kbuildsycoca6 kbuildsycoca5; do command -v "$k" >/dev/null && { "$k" >/dev/null 2>&1 || true; break; }; done
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$DATA/icons/hicolor" 2>/dev/null || true
 
 say "Starting Power EQ"
 setsid "$BIN" >/dev/null 2>&1 < /dev/null &
