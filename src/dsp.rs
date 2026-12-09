@@ -151,30 +151,40 @@ fn combine(bands: &[Eval], f: f64, envelope: bool) -> f64 {
 
 // ---------- graphic layout ----------
 pub const TEN: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+#[allow(dead_code)]
 const ISO15: [f32; 15] = [25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 16000.0];
+#[allow(dead_code)]
 const ISO31: [f32; 31] = [
     20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
     800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
 ];
 
+#[allow(dead_code)]
 pub fn log_spaced(n: usize, first: f32, last: f32) -> Vec<f32> {
     let (a, b) = ((first as f64).ln(), (last as f64).ln());
     (0..n).map(|i| (a + (b - a) * i as f64 / (n.max(2) - 1) as f64).exp() as f32).collect()
 }
 
+/// Graphic layout as the original computes it: first/last frequency per band count,
+/// log-spaced centres rounded to whole Hz.
 pub fn graphic_freqs(count: usize) -> Vec<f32> {
-    match count {
-        10 => TEN.to_vec(),
-        15 => ISO15.to_vec(),
-        31 => ISO31.to_vec(),
-        n => log_spaced(n.clamp(5, 32), 31.0, 16000.0),
-    }
+    let n = count.clamp(5, 32);
+    let (first, last) = match n {
+        0..=9 => (60.0f64, 14000.0f64),
+        10..=11 => (31.0, 16000.0),
+        12..=14 => (29.5, 16000.0),
+        15..=23 => (25.0, 16000.0),
+        24..=30 => (25.0, 20000.0),
+        _ => (15.874, 20000.0),
+    };
+    let (lf, ll) = (first.log10(), last.log10());
+    (0..n).map(|i| 10f64.powf(lf + (ll - lf) * i as f64 / (n - 1) as f64).round() as f32).collect()
 }
 
+/// Graphic band Q: 1.0841 at 5 bands .. 3.33 at 32 bands.
 pub fn q_for(freqs: &[f32]) -> f32 {
-    if freqs.len() < 2 { return 1.41; }
-    let r = ((freqs[freqs.len() - 1] / freqs[0]) as f64).powf(1.0 / (freqs.len() - 1) as f64);
-    ((r.sqrt() / (r - 1.0)) as f32).clamp(0.5, 6.0)
+    let n = freqs.len().clamp(5, 32) as f32;
+    1.0841 + (3.33 - 1.0841) * (n - 5.0) / 27.0
 }
 
 pub fn interp(fs: &[f32], gs: &[f32], f: f32) -> f32 {
@@ -251,11 +261,8 @@ impl Settings {
         let fs = self.layout();
         let gains = self.current.gains_on(&fs);
         let q = q_for(&fs) as f64;
-        fs.iter().zip(gains).map(|(&f, g)| {
-            let flat = g.abs() < 1e-3;
-            let sg = if flat { 1.0 } else { g as f64 };
-            Eval { c: coefs(PEAKING, f as f64, q, sg), gain: sg, kind: PEAKING, silent: flat }
-        }).collect()
+        // Graphic bands are Band Pass filters: dB = gain x |H|.
+        fs.iter().zip(gains).map(|(&f, g)| Eval { c: coefs(BAND_PASS, f as f64, q, 0.0), gain: g as f64, kind: BAND_PASS, silent: false }).collect()
     }
 
     /// Displayed curve: EQ + tone (both channels averaged) + preamp.

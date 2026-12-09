@@ -96,7 +96,7 @@ impl App {
             let g = self.s.current.gains_on(&layout);
             let p = &mut self.s.current;
             p.parametric = true;
-            p.bands = layout.iter().zip(g).map(|(&f, g)| Band::new(PEAKING, f.round(), q, g)).collect();
+            p.bands = layout.iter().zip(g).map(|(&f, g)| Band::new(BAND_PASS, f.round(), q, g)).collect();
         }
         self.selected = 0;
         self.s.modified = true;
