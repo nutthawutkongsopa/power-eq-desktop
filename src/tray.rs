@@ -10,21 +10,14 @@ pub static TOGGLE: AtomicBool = AtomicBool::new(false);
 fn show() { crate::SHOW.store(true, Ordering::SeqCst); }
 fn quit() { crate::QUIT.store(true, Ordering::SeqCst); }
 
-/// 32x32 RGBA: four EQ bars in the app's accent colour.
-fn rgba() -> (Vec<u8>, u32) {
-    const N: u32 = 32;
-    let heights = [14, 26, 18, 22];
-    let mut px = vec![0u8; (N * N * 4) as usize];
-    for (i, h) in heights.iter().enumerate() {
-        let x0 = 3 + i as u32 * 7;
-        for y in (N - 3 - h)..(N - 3) {
-            for x in x0..x0 + 5 {
-                let o = ((y * N + x) * 4) as usize;
-                px[o..o + 4].copy_from_slice(&[0x22, 0xC3, 0xE6, 0xFF]);
-            }
-        }
-    }
-    (px, N)
+/// The app icon (packaging/linux/power-eq.svg, also the menu icon) as straight RGBA, n x n.
+pub fn icon_rgba(n: u32) -> Vec<u8> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_str(include_str!("../packaging/linux/power-eq.svg"), &usvg::Options::default(), &usvg::Resolvers::default()).expect("icon svg");
+    let mut pm = tiny_skia::Pixmap::new(n, n).expect("icon size");
+    let k = n as f32 / tree.size().width();
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+    pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect()
 }
 
 pub use imp::{start, Tray};
@@ -40,10 +33,11 @@ mod imp {
         fn id(&self) -> String { "power-eq".into() }
         fn title(&self) -> String { "Power EQ".into() }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            let (px, n) = rgba();
-            // ksni wants ARGB.
-            let data = px.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
-            vec![ksni::Icon { width: n as i32, height: n as i32, data }]
+            // ksni wants ARGB; offer a couple of sizes so the panel can pick a sharp one.
+            [22u32, 32, 64].iter().map(|&n| {
+                let data = icon_rgba(n).chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+                ksni::Icon { width: n as i32, height: n as i32, data }
+            }).collect()
         }
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: "Power EQ".into(), description: format!("{} \u{b7} {}", self.preset, if self.enabled { "on" } else { "off" }), ..Default::default() }
@@ -97,9 +91,8 @@ mod imp {
             let quit_item = MenuItem::new("Quit", true, None);
             let menu = Menu::new();
             let _ = menu.append_items(&[&show_item, &on_item, &PredefinedMenuItem::separator(), &quit_item]);
-            let (px, n) = rgba();
             let tray = match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Power EQ")
-                .with_icon(Icon::from_rgba(px, n, n).expect("icon")).build() {
+                .with_icon(Icon::from_rgba(icon_rgba(32), 32, 32).expect("icon")).build() {
                 Ok(t) => t,
                 Err(e) => { eprintln!("no tray icon: {e}"); return; }
             };
@@ -133,4 +126,14 @@ mod imp {
     pub struct Tray;
     pub fn start() -> Option<Tray> { None }
     impl Tray { pub fn set(&self, _: bool, _: &str) {} }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn icon_renders() {
+        let px = super::icon_rgba(32);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        assert!(px.chunks_exact(4).any(|p| p == [0x22, 0xC3, 0xE6, 0xFF]), "accent knobs drawn");
+    }
 }

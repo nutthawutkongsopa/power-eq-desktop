@@ -810,7 +810,8 @@ fn main() {
         .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([900.0, 700.0])
         .with_title("Power EQ")
-        .with_app_id("power-eq"); // matches power-eq.desktop, so the desktop shows its icon
+        .with_app_id("power-eq") // matches power-eq.desktop, so the desktop shows its icon
+        .with_icon(Arc::new(egui::IconData { rgba: tray::icon_rgba(64), width: 64, height: 64 }));
     if shot.is_some() {
         // Don't take focus from whatever the person is doing.
         viewport = viewport.with_active(false);

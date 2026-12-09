@@ -1,9 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#101418"/>
+  <g stroke="#3A444D" stroke-width="3" stroke-linecap="round">
+    <line x1="14" y1="11" x2="14" y2="53"/>
+    <line x1="26" y1="11" x2="26" y2="53"/>
+    <line x1="38" y1="11" x2="38" y2="53"/>
+    <line x1="50" y1="11" x2="50" y2="53"/>
+  </g>
+  <path d="M6 43 C10 42 12 40 14 39 C19 36 21 22 26 22 C31 22 33 33 38 33 C43 33 45 19 50 19 C53 19 55 18 58 17"
+        fill="none" stroke="#22C3E6" stroke-width="2.5" stroke-linecap="round" opacity="0.55"/>
   <g fill="#22C3E6">
-    <rect x="11" y="30" width="8" height="24" rx="2"/>
-    <rect x="23" y="12" width="8" height="42" rx="2"/>
-    <rect x="35" y="24" width="8" height="30" rx="2"/>
-    <rect x="47" y="18" width="8" height="36" rx="2"/>
+    <rect x="8" y="35" width="12" height="8" rx="3"/>
+    <rect x="20" y="18" width="12" height="8" rx="3"/>
+    <rect x="32" y="29" width="12" height="8" rx="3"/>
+    <rect x="44" y="15" width="12" height="8" rx="3"/>
   </g>
 </svg>
