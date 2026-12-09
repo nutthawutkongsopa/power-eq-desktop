@@ -6,6 +6,9 @@
 //!   power-eq --quit              stop the running Power EQ
 //!   power-eq --screenshot a.png  draw ~120 frames without audio, save the window picture, exit
 
+// A GUI app on Windows: no console window next to it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod audio;
 mod dsp;
 mod engine;

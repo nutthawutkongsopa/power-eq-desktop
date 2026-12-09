@@ -8,11 +8,20 @@ A system-wide equalizer for Linux and Windows (Rust + egui). It uses the same fo
 
 ![Equalizer tab](docs/equalizer.png)
 
-## Install (Linux x86_64)
+## Install
+**Linux x86_64:**
 ```
 curl -fsSL https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/install.sh | bash
 ```
-This installs the latest release for your user, with no sudo: the program goes in `~/.local/bin/power-eq`, so you can run `power-eq` from a terminal, with an app-menu entry and an icon. It then starts Power EQ. Run the same command again to update. Needs glibc 2.31+ (Ubuntu 20.04, Debian 11 or newer) and PipeWire or PulseAudio (`pactl`, `parec`, `pacat`). On Windows, build it with cargo (see below).
+This installs for your user, with no sudo, into `~/.local/bin/power-eq` (so `power-eq` runs from a terminal). It adds an app-menu entry and an icon, then starts Power EQ. Needs glibc 2.31+ (Ubuntu 20.04, Debian 11 or newer) and PipeWire or PulseAudio (`pactl`, `parec`, `pacat`).
+
+**Windows 10/11 x64 (PowerShell):**
+```
+irm https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/install.ps1 | iex
+```
+This installs for your user, with no admin, into `%LOCALAPPDATA%\Programs\Power EQ`. It adds a Start-menu shortcut and puts the folder on your PATH (`power-eq` works in a new terminal), then starts Power EQ. You also need [VB-Audio Virtual Cable](https://vb-audio.com/Cable/); the script tells you if it's missing.
+
+Run the same command again to update.
 
 ## How audio is routed
 - **Linux (PipeWire or PulseAudio):** on start, Power EQ creates a "Power EQ" output and makes it the default. It processes that audio and plays it on the output that was the default before. On exit, it puts the old default back. If the process is killed, a watchdog does the same within about 1 second. Needs `pactl`, `parec` and `pacat` (pipewire-pulse or pulseaudio-utils).
