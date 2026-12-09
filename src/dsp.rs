@@ -34,7 +34,7 @@ pub fn coefs(kind: usize, freq: f64, q: f64, gain_db: f64) -> Coefs {
     let w0 = 2.0 * PI * f / RATE;
     let (cs, sn) = (w0.cos(), w0.sin());
     let alpha = sn / (2.0 * q.max(0.01));
-    let (mut b0, mut b1, mut b2, a0, a1, a2, mut inc);
+    let (mut b0, b1, mut b2, a0, a1, a2, mut inc);
     inc = true;
     match kind {
         LOW_PASS => {
