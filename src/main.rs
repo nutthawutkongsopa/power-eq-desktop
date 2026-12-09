@@ -1,17 +1,23 @@
-//! Power EQ — desktop preview of the Power EQ Android app (github.com/nutthawutkongsopa/power-eq-android).
-//! Same curves, presets and controls as the phone's main screen; no audio processing.
+//! Power EQ for desktop: the Power EQ Android app (github.com/nutthawutkongsopa/power-eq-android)
+//! as a system-wide equalizer, with the same curves, band layout and processing formulas.
 //!
-//!   power-eq-desktop                     open the preview
-//!   power-eq-desktop --screenshot a.png  draw ~120 frames, save the window picture, exit
+//!   power-eq-desktop                     run the equalizer
+//!   power-eq-desktop --output <name>     play to this device (default: the current default output)
+//!   power-eq-desktop --screenshot a.png  draw ~120 frames without audio, save the window picture, exit
 
+mod audio;
 mod dsp;
+mod engine;
 mod presets;
+mod tray;
 
 use dsp::*;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const BG: Color32 = Color32::from_rgb(0x07, 0x09, 0x0B);
 const SURFACE: Color32 = Color32::from_rgb(0x10, 0x14, 0x18);
@@ -26,6 +32,7 @@ const SIDE_W: f32 = 250.0;
 enum Drag {
     None,
     Slider(usize),
+    HSlider(usize),
     Knob(usize, f32, f32), // which, start y, start value
     Point(usize),
 }
@@ -37,6 +44,14 @@ enum Action {
     Tone,
     Limit,
     Compr,
+    Tab(usize),
+    Quit,
+    SavePreset,
+    DeletePreset,
+    PlayOn(String),
+    Bind(String),
+    Unbind(String),
+    ResetCompr,
     Mode,
     Bands(usize),
     SelectBand(usize),
@@ -55,22 +70,141 @@ struct App {
     frames: u32,
     shot_requested: bool,
     shot_done: Arc<AtomicBool>,
+    shared: Arc<audio::Shared>,
+    audio: Result<audio::Backend, String>,
+    rate: f64,
+    applied: Option<Settings>,
+    tab: usize,
+    /// Device id -> preset name, loaded when that device becomes the output (Android EqStore.bind).
+    bindings: BTreeMap<String, String>,
+    outputs: Vec<audio::Output>,
+    /// Name typed in the "Save preset" dialog while it's open.
+    naming: Option<String>,
+    dirty: bool,
+    saved_at: Instant,
+    polled_at: Instant,
+    tray: Option<tray::Tray>,
+    /// What the tray shows now: (enabled, preset name).
+    tray_state: Option<(bool, String)>,
+}
+
+/// What's kept between runs.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct State {
+    settings: Settings,
+    user_presets: Vec<Preset>,
+    bindings: BTreeMap<String, String>,
+}
+
+fn state_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.map(|b| b.join("power-eq").join("state.json"))
+}
+
+fn load_state() -> Option<State> {
+    let path = state_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            // Keep the unreadable file instead of overwriting the user's presets with defaults.
+            eprintln!("{}: {e}; moved aside to state.json.bad", path.display());
+            let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+            None
+        }
+    }
 }
 
 impl App {
-    fn new(shot: Option<PathBuf>) -> Self {
-        let presets = presets::all();
+    fn new(shot: Option<PathBuf>, output: Option<String>) -> Self {
+        let mut presets = presets::all();
         let flat = presets.iter().position(|p| p.name == "Flat").unwrap_or(0);
-        App {
-            s: Settings {
-                enabled: true, eq: true, tone: true, limiter: true, compressor: false,
-                band_count: 10, graphic_envelope: true, parametric_envelope: false,
-                bass_freq: 90.0, bass_q: 0.8, treble_freq: 10000.0, treble_q: 0.6,
-                current: presets[flat].clone(), preset_index: flat, modified: false,
-            },
-            presets, scroll: 0, selected: 0, drag: Drag::None,
+        let saved = if shot.is_some() { None } else { load_state() };
+        let default = Settings {
+            enabled: true, eq: true, tone: true, limiter: true, compressor: false,
+            band_count: 10, graphic_envelope: true, parametric_envelope: false,
+            bass_freq: 90.0, bass_q: 0.8, treble_freq: 10000.0, treble_q: 0.6,
+            current: presets[flat].clone(), preset_index: flat, modified: false,
+            balance: 0.0, limiter_threshold_db: 0.0, limiter_release_ms: 75.0, compr: Compressor::default(),
+        };
+        let (mut s, bindings) = match saved {
+            Some(st) => { presets.extend(st.user_presets); (st.settings, st.bindings) }
+            None => (default, BTreeMap::new()),
+        };
+        s.preset_index = presets.iter().position(|p| p.name == s.current.name).unwrap_or(usize::MAX);
+        let shared = Arc::new(audio::Shared { params: Mutex::new(Arc::new(engine::Params::new(&s, 48000.0))), error: Mutex::new(None) });
+        let audio = if shot.is_some() { Err("audio off in screenshot mode".into()) } else { audio::start(shared.clone(), output) };
+        let rate = audio.as_ref().map(|a| a.rate).unwrap_or(48000.0);
+        let mut app = App {
+            s, presets, scroll: 0, selected: 0, drag: Drag::None,
             shot, frames: 0, shot_requested: false, shot_done: Arc::new(AtomicBool::new(false)),
+            shared, audio, rate, applied: None, tab: 0,
+            bindings, outputs: audio::outputs(), naming: None, dirty: false, saved_at: Instant::now(), polled_at: Instant::now(),
+            tray: None, tray_state: None,
+        };
+        if app.shot.is_none() { app.tray = tray::start(); }
+        if let Ok(t) = app.audio.as_ref().map(|a| a.target.clone()) { app.on_device(&t); }
+        app
+    }
+
+    /// The output changed: load the preset bound to it (Android EqStore.onDeviceChanged).
+    fn on_device(&mut self, id: &str) {
+        if let Some(i) = self.bindings.get(id).and_then(|n| self.presets.iter().position(|p| &p.name == n)) { self.act(Action::Preset(i)); }
+    }
+
+    fn label(&self, id: &str) -> String {
+        self.outputs.iter().find(|o| o.0 == id).map(|o| o.1.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    fn save_state(&mut self) {
+        let Some(path) = state_path() else { return };
+        let st = State { settings: self.s.clone(), user_presets: self.presets.iter().filter(|p| !p.built_in).cloned().collect(), bindings: self.bindings.clone() };
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        // Write then rename, so a crash mid-write can't leave a half file.
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(&st).unwrap()).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+            eprintln!("could not save {}", path.display());
         }
+        self.dirty = false;
+        self.saved_at = Instant::now();
+    }
+
+    /// Save the working preset as a user preset (Android EqStore.saveCurrentAs); same name overwrites.
+    fn save_preset(&mut self, name: &str) {
+        let mut name = name.trim().to_string();
+        if name.is_empty() { return; }
+        if self.presets.iter().any(|p| p.built_in && p.name == name) { name += " (my)"; }
+        let p = Preset { name: name.clone(), built_in: false, ..self.s.current.clone() };
+        let i = match self.presets.iter().position(|q| !q.built_in && q.name == name) {
+            Some(i) => { self.presets[i] = p.clone(); i }
+            None => { self.presets.push(p.clone()); self.presets.len() - 1 }
+        };
+        self.s.current = p;
+        self.s.preset_index = i;
+        self.s.modified = false;
+        self.dirty = true;
+    }
+
+    /// Recompute the processor's band gains when the settings change (EqEngine.apply).
+    fn sync_audio(&mut self) {
+        if self.applied.as_ref() == Some(&self.s) { return; }
+        *self.shared.params.lock().unwrap() = Arc::new(engine::Params::new(&self.s, self.rate));
+        self.applied = Some(self.s.clone());
+        self.dirty = true;
+    }
+
+    fn set_hslider(&mut self, id: usize, rows: &[(Rect, usize)], x: f32) {
+        if let Some((r, _)) = rows.iter().find(|(_, i)| *i == id) {
+            let (_, mn, mx) = VOL[id];
+            vol_set(&mut self.s, id, mn + ((x - r.left() - 7.0) / (r.width() - 14.0)).clamp(0.0, 1.0) * (mx - mn));
+        }
+    }
+
+    fn audio_status(&self) -> String {
+        if let Some(e) = self.shared.error.lock().unwrap().clone() { return format!("Audio: {e}"); }
+        match &self.audio { Ok(a) => format!("Power EQ \u{2192} {}", self.label(&a.target)), Err(e) => format!("Audio: {e}") }
     }
 
     fn set_graphic_gain(&mut self, i: usize, g: f32) {
@@ -110,6 +244,31 @@ impl App {
             Action::Tone => self.s.tone = !self.s.tone,
             Action::Limit => self.s.limiter = !self.s.limiter,
             Action::Compr => self.s.compressor = !self.s.compressor,
+            Action::Quit => QUIT.store(true, Ordering::SeqCst),
+            Action::Tab(t) => { self.tab = t; if t == 3 { self.outputs = audio::outputs(); } }
+            Action::SavePreset => {
+                let n = &self.s.current.name;
+                let user = self.presets.get(self.s.preset_index).is_some_and(|p| !p.built_in);
+                self.naming = Some(if user { n.clone() } else { format!("{n} (my)") });
+            }
+            Action::DeletePreset => {
+                if let Some(p) = self.presets.get(self.s.preset_index).filter(|p| !p.built_in) {
+                    let name = p.name.clone();
+                    self.presets.remove(self.s.preset_index);
+                    self.bindings.retain(|_, v| *v != name);
+                    self.s.preset_index = usize::MAX;
+                    self.s.modified = true;
+                    self.dirty = true;
+                }
+            }
+            Action::PlayOn(id) => {
+                if let Ok(a) = &mut self.audio {
+                    match a.set_output(&id) { Ok(()) => self.on_device(&id), Err(e) => *self.shared.error.lock().unwrap() = Some(e) }
+                }
+            }
+            Action::Bind(id) => { self.bindings.insert(id, self.s.current.name.clone()); self.dirty = true; }
+            Action::Unbind(id) => { self.bindings.remove(&id); self.dirty = true; }
+            Action::ResetCompr => { let on = self.s.compressor; self.s.compr = Compressor::default(); self.s.compressor = on; }
             Action::Mode => self.toggle_mode(),
             Action::Bands(n) => self.s.band_count = n,
             Action::SelectBand(i) => self.selected = i,
@@ -129,6 +288,53 @@ impl App {
     }
 }
 
+/// Volume tab sliders: label and range as in Android's VolumeTab.
+const VOL: [(&str, f32, f32); 14] = [
+    ("Preamp", -15.0, 15.0), ("Balance", -1.0, 1.0), ("Threshold", -30.0, 0.0), ("Release", 1.0, 500.0),
+    ("Threshold", -90.0, 0.0), ("Ratio", 1.0, 10.0), ("Attack", 1.0, 120.0), ("Release", 1.0, 500.0), ("Knee", 0.0, 20.0),
+    ("Expand Ratio", 1.0, 10.0), ("Noise Gate", -90.0, 0.0), ("Pre-gain", 0.0, 45.0), ("Gain", 0.0, 45.0), ("Frequency", 20.0, 20000.0),
+];
+
+fn vol_get(s: &Settings, id: usize) -> f32 {
+    let c = &s.compr;
+    [s.current.preamp, s.balance, s.limiter_threshold_db, s.limiter_release_ms, c.threshold_db, c.ratio, c.attack_ms, c.release_ms,
+     c.knee_db, c.expand_ratio, c.noise_gate_db, c.pre_gain_db, c.makeup_db, c.freq][id]
+}
+
+fn vol_set(s: &mut Settings, id: usize, v: f32) {
+    let c = &mut s.compr;
+    match id {
+        0 => { s.current.preamp = (v * 10.0).round() / 10.0; s.modified = true; }
+        1 => s.balance = if v.abs() < 0.03 { 0.0 } else { v },
+        2 => s.limiter_threshold_db = v,
+        3 => s.limiter_release_ms = v,
+        4 => c.threshold_db = v,
+        5 => c.ratio = v,
+        6 => c.attack_ms = v,
+        7 => c.release_ms = v,
+        8 => c.knee_db = v,
+        9 => c.expand_ratio = v,
+        10 => c.noise_gate_db = v,
+        11 => c.pre_gain_db = v,
+        12 => c.makeup_db = v,
+        _ => c.freq = v.round(),
+    }
+}
+
+fn vol_text(s: &Settings, id: usize) -> String {
+    let v = vol_get(s, id);
+    match id {
+        0 => format!("{v:+.1} dB"),
+        1 => if v < -0.01 { format!("L {}%", (-v * 100.0).round()) } else if v > 0.01 { format!("R {}%", (v * 100.0).round()) } else { "Center".into() },
+        3 | 7 => format!("{} ms", v.round()),
+        5 | 9 => format!("{v:.1}:1"),
+        6 => format!("{v:.1} ms"),
+        10 => format!("{v:.0} dB"),
+        13 => format!("{} Hz", v.round()),
+        _ => format!("{v:.1} dB"),
+    }
+}
+
 fn hz(f: f32) -> String {
     if f >= 1000.0 {
         let k = f / 1000.0;
@@ -144,6 +350,7 @@ struct Frame<'a> {
     hits: Vec<(Rect, Action)>,
     knobs: Vec<(Rect, usize)>,
     sliders: Vec<(Rect, usize, f32, f32)>, // rect, index, mid y, half height
+    hsliders: Vec<(Rect, usize)>,          // track rect, VOL index
 }
 
 impl<'a> Frame<'a> {
@@ -152,6 +359,26 @@ impl<'a> Frame<'a> {
     }
     fn centered(&self, pos: Pos2, s: &str, size: f32, c: Color32) {
         self.p.text(pos, Align2::CENTER_BOTTOM, s, FontId::proportional(size), c);
+    }
+    /// Labelled horizontal slider row (Android SliderRow); returns the next row's y.
+    fn hslider(&mut self, x: f32, y: f32, w: f32, id: usize, s: &Settings, enabled: bool) -> f32 {
+        let (label, mn, mx) = VOL[id];
+        let v = vol_get(s, id);
+        self.text(Pos2::new(x, y + 16.0), label, 12.0, if enabled { TEXT } else { DIM });
+        self.p.text(Pos2::new(x + w, y + 16.0), Align2::RIGHT_BOTTOM, vol_text(s, id), FontId::proportional(12.0), if enabled { TEXT } else { DIM });
+        let ty = y + 28.0;
+        let frac = ((v - mn) / (mx - mn)).clamp(0.0, 1.0);
+        let kx = x + 7.0 + frac * (w - 14.0);
+        let col = if enabled { ACCENT } else { DIM };
+        self.p.line_segment([Pos2::new(x + 7.0, ty), Pos2::new(x + w - 7.0, ty)], Stroke::new(4.0, TRACK));
+        self.p.line_segment([Pos2::new(x + 7.0, ty), Pos2::new(kx, ty)], Stroke::new(4.0, col));
+        self.p.circle_filled(Pos2::new(kx, ty), 7.0, col);
+        if enabled { self.hsliders.push((Rect::from_min_max(Pos2::new(x, ty - 10.0), Pos2::new(x + w, ty + 10.0)), id)); }
+        y + 42.0
+    }
+    fn section(&self, x: f32, y: f32, title: &str) -> f32 {
+        self.text(Pos2::new(x, y + 18.0), title, 14.0, ACCENT);
+        y + 26.0
     }
     fn toggle(&mut self, x: f32, y: f32, label: &str, on: bool, a: Action) -> f32 {
         let galley = self.p.layout_no_wrap(label.to_string(), FontId::proportional(13.0), TEXT);
@@ -182,7 +409,7 @@ impl App {
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let full = resp.rect;
         painter.rect_filled(full, 0.0, BG);
-        let mut fr = Frame { p: &painter, hits: Vec::new(), knobs: Vec::new(), sliders: Vec::new() };
+        let mut fr = Frame { p: &painter, hits: Vec::new(), knobs: Vec::new(), sliders: Vec::new(), hsliders: Vec::new() };
         let s = self.s.clone();
 
         // sidebar with presets
@@ -195,7 +422,7 @@ impl App {
             let active = i == s.preset_index;
             if active { painter.rect_filled(r, 0.0, TRACK); }
             fr.text(Pos2::new(16.0, y + 22.0), &p.name, 14.0, if active { ACCENT } else { TEXT });
-            fr.text(Pos2::new(16.0, y + 39.0), &format!("Built-in · {}", if p.parametric { "Parametric" } else { "Graphic" }), 11.0, DIM);
+            fr.text(Pos2::new(16.0, y + 39.0), &format!("{} · {}", if p.built_in { "Built-in" } else { "User" }, if p.parametric { "Parametric" } else { "Graphic" }), 11.0, DIM);
             fr.hits.push((r, Action::Preset(i)));
             y += 44.0;
         }
@@ -210,7 +437,14 @@ impl App {
         fr.hits.push((Rect::from_center_size(pc, Vec2::splat(40.0)), Action::Power));
         fr.text(Pos2::new(x0 + 56.0, full.top() + 40.0), &format!("{}{}", s.current.name, if s.modified { " *" } else { "" }), 22.0, TEXT);
         let mode = if s.current.parametric { format!("Parametric · {} bands", s.current.bands.len()) } else { format!("Graphic · {} bands", s.layout().len()) };
-        fr.text(Pos2::new(x0 + 56.0, full.top() + 60.0), &format!("{mode} · Desktop preview of the Android app"), 12.0, DIM);
+        let status = if self.shot.is_some() { String::new() } else { format!(" · {}", self.audio_status()) };
+        fr.text(Pos2::new(x0 + 56.0, full.top() + 60.0), &format!("{mode}{status}"), 12.0, DIM);
+        let user = self.presets.get(s.preset_index).is_some_and(|p| !p.built_in);
+        let mut bx = x0 + w - if user { 310.0 } else { 235.0 };
+        bx = fr.toggle(bx, full.top() + 18.0, "Save", false, Action::SavePreset);
+        if user { bx = fr.toggle(bx, full.top() + 18.0, "Delete", false, Action::DeletePreset); }
+        bx = fr.toggle(bx, full.top() + 18.0, "Devices", self.tab == 3, Action::Tab(3));
+        fr.toggle(bx, full.top() + 18.0, "Quit", false, Action::Quit);
 
         // graph
         let gr = Rect::from_min_size(Pos2::new(x0, full.top() + 72.0), Vec2::new(w, 250.0));
@@ -254,92 +488,149 @@ impl App {
             }
         }
 
-        // knobs
-        let ky = gr.bottom() + 64.0;
-        let knobs = [
-            ("Bass", s.current.bass, 0.0, BASS_MAX_DB, format!("{:.1} dB", s.current.bass), s.tone),
-            ("Treble", s.current.treble, 0.0, TREBLE_MAX_DB, format!("{:.1} dB", s.current.treble), s.tone),
-            ("Preamp", s.current.preamp, -15.0, 15.0, format!("{:+.1} dB", s.current.preamp), true),
-        ];
-        for (k, (label, v, mn, mx, vt, en)) in knobs.iter().enumerate() {
-            let c = Pos2::new(x0 + w * (1.0 + 2.0 * k as f32) / 6.0, ky);
-            let col = if *en { ACCENT } else { DIM };
-            painter.add(Shape::line(arc(c, 38.0, 135.0, 270.0), Stroke::new(7.0, TRACK)));
-            let frac = ((v - mn) / (mx - mn)).clamp(0.0, 1.0);
-            if frac > 0.002 { painter.add(Shape::line(arc(c, 38.0, 135.0, 270.0 * frac), Stroke::new(7.0, col))); }
-            painter.circle_filled(c, 28.0, Color32::from_rgb(0x1C, 0x22, 0x28));
-            let a = (135.0 + 270.0 * frac).to_radians();
-            let dir = Vec2::new(a.cos(), a.sin());
-            painter.line_segment([c + dir * 8.0, c + dir * 22.0], Stroke::new(3.0, col));
-            fr.centered(c + Vec2::new(0.0, 60.0), vt, 13.0, TEXT);
-            fr.centered(c + Vec2::new(0.0, 76.0), label, 11.0, DIM);
-            fr.knobs.push((Rect::from_center_size(c, Vec2::splat(80.0)), k));
+        // tabs (Android MainScreen TabRow)
+        let tw = w / 3.0;
+        for (i, t) in ["Equalizer", "Volume", "Reverb"].iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(x0 + tw * i as f32, gr.bottom() + 6.0), Vec2::new(tw, 32.0));
+            painter.text(r.center(), Align2::CENTER_CENTER, *t, FontId::proportional(14.0), if self.tab == i { ACCENT } else { DIM });
+            painter.line_segment([Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())], Stroke::new(if self.tab == i { 2.5 } else { 1.0 }, if self.tab == i { ACCENT } else { TRACK }));
+            fr.hits.push((r, Action::Tab(i)));
         }
 
-        // toggles
-        let ty = ky + 92.0;
-        let mut tx = x0;
-        tx = fr.toggle(tx, ty, "Equ", s.eq, Action::Eq);
-        tx = fr.toggle(tx, ty, "Tone", s.tone, Action::Tone);
-        tx = fr.toggle(tx, ty, "Limit", s.limiter, Action::Limit);
-        tx = fr.toggle(tx, ty, "Compr", s.compressor, Action::Compr);
-        tx = fr.toggle(tx, ty, if s.current.parametric { "Parametric" } else { "Graphic" }, s.current.parametric, Action::Mode);
-        tx += 16.0;
-        for (n, l) in [(5, "5"), (10, "10 (ISO)"), (15, "15 (ISO)"), (31, "31 (ISO)")] {
-            tx = fr.toggle(tx, ty, l, !s.current.parametric && s.band_count == n, Action::Bands(n));
-        }
+        if self.tab == 0 {
+            // knobs
+            let ky = gr.bottom() + 100.0;
+            let knobs = [
+                ("Bass", s.current.bass, 0.0, BASS_MAX_DB, format!("{:.1} dB", s.current.bass), s.tone),
+                ("Treble", s.current.treble, 0.0, TREBLE_MAX_DB, format!("{:.1} dB", s.current.treble), s.tone),
+                ("Preamp", s.current.preamp, -15.0, 15.0, format!("{:+.1} dB", s.current.preamp), true),
+            ];
+            for (k, (label, v, mn, mx, vt, en)) in knobs.iter().enumerate() {
+                let c = Pos2::new(x0 + w * (1.0 + 2.0 * k as f32) / 6.0, ky);
+                let col = if *en { ACCENT } else { DIM };
+                painter.add(Shape::line(arc(c, 38.0, 135.0, 270.0), Stroke::new(7.0, TRACK)));
+                let frac = ((v - mn) / (mx - mn)).clamp(0.0, 1.0);
+                if frac > 0.002 { painter.add(Shape::line(arc(c, 38.0, 135.0, 270.0 * frac), Stroke::new(7.0, col))); }
+                painter.circle_filled(c, 28.0, Color32::from_rgb(0x1C, 0x22, 0x28));
+                let a = (135.0 + 270.0 * frac).to_radians();
+                let dir = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([c + dir * 8.0, c + dir * 22.0], Stroke::new(3.0, col));
+                fr.centered(c + Vec2::new(0.0, 60.0), vt, 13.0, TEXT);
+                fr.centered(c + Vec2::new(0.0, 76.0), label, 11.0, DIM);
+                fr.knobs.push((Rect::from_center_size(c, Vec2::splat(80.0)), k));
+            }
 
-        // graphic sliders or parametric editor
-        let by = ty + 50.0;
-        if !s.current.parametric {
-            let layout = s.layout();
-            let gains = s.current.gains_on(&layout);
-            let h = (full.bottom() - by - 50.0).max(120.0);
-            let step = w / layout.len() as f32;
-            for (i, f) in layout.iter().enumerate() {
-                let cx = x0 + step * (i as f32 + 0.5);
-                let top = by + 18.0;
-                let mid = top + h / 2.0;
-                painter.line_segment([Pos2::new(cx, top), Pos2::new(cx, top + h)], Stroke::new(4.0, TRACK));
-                let kyy = mid - gains[i] / 15.0 * h / 2.0;
-                let col = if s.eq { ACCENT } else { DIM };
-                painter.line_segment([Pos2::new(cx, mid), Pos2::new(cx, kyy)], Stroke::new(4.0, col));
-                painter.rect_filled(Rect::from_center_size(Pos2::new(cx, kyy), Vec2::new(22.0, 10.0)), 3.0, col);
-                fr.centered(Pos2::new(cx, by + 10.0), &format!("{}{:.1}", if gains[i] > 0.05 { "+" } else { "" }, gains[i]), 10.0, TEXT);
-                fr.centered(Pos2::new(cx, top + h + 18.0), &hz(*f), 11.0, DIM);
-                fr.sliders.push((Rect::from_min_size(Pos2::new(cx - step / 2.0, top - 6.0), Vec2::new(step, h + 12.0)), i, mid, h / 2.0));
+            // toggles
+            let ty = ky + 92.0;
+            let mut tx = x0;
+            tx = fr.toggle(tx, ty, "Equ", s.eq, Action::Eq);
+            tx = fr.toggle(tx, ty, "Tone", s.tone, Action::Tone);
+            tx = fr.toggle(tx, ty, "Limit", s.limiter, Action::Limit);
+            tx = fr.toggle(tx, ty, "Compr", s.compressor, Action::Compr);
+            tx = fr.toggle(tx, ty, if s.current.parametric { "Parametric" } else { "Graphic" }, s.current.parametric, Action::Mode);
+            tx += 16.0;
+            for (n, l) in [(5, "5"), (10, "10 (ISO)"), (15, "15 (ISO)"), (31, "31 (ISO)")] {
+                tx = fr.toggle(tx, ty, l, !s.current.parametric && s.band_count == n, Action::Bands(n));
+            }
+
+            // graphic sliders or parametric editor
+            let by = ty + 50.0;
+            if !s.current.parametric {
+                let layout = s.layout();
+                let gains = s.current.gains_on(&layout);
+                let h = (full.bottom() - by - 50.0).max(120.0);
+                let step = w / layout.len() as f32;
+                for (i, f) in layout.iter().enumerate() {
+                    let cx = x0 + step * (i as f32 + 0.5);
+                    let top = by + 18.0;
+                    let mid = top + h / 2.0;
+                    painter.line_segment([Pos2::new(cx, top), Pos2::new(cx, top + h)], Stroke::new(4.0, TRACK));
+                    let kyy = mid - gains[i] / 15.0 * h / 2.0;
+                    let col = if s.eq { ACCENT } else { DIM };
+                    painter.line_segment([Pos2::new(cx, mid), Pos2::new(cx, kyy)], Stroke::new(4.0, col));
+                    painter.rect_filled(Rect::from_center_size(Pos2::new(cx, kyy), Vec2::new(22.0, 10.0)), 3.0, col);
+                    fr.centered(Pos2::new(cx, by + 10.0), &format!("{}{:.1}", if gains[i] > 0.05 { "+" } else { "" }, gains[i]), 10.0, TEXT);
+                    fr.centered(Pos2::new(cx, top + h + 18.0), &hz(*f), 11.0, DIM);
+                    fr.sliders.push((Rect::from_min_size(Pos2::new(cx - step / 2.0, top - 6.0), Vec2::new(step, h + 12.0)), i, mid, h / 2.0));
+                }
+            } else {
+                let mut bx = x0;
+                for (i, b) in s.current.bands.iter().enumerate() {
+                    bx = fr.toggle(bx, by, &format!("{}: {}", i + 1, hz(b.freq)), i == self.selected, Action::SelectBand(i));
+                }
+                if s.current.bands.len() < 64 { fr.toggle(bx, by, "+ Add band", false, Action::AddBand); }
+                if let Some(b) = s.current.bands.get(self.selected) {
+                    let card = Rect::from_min_size(Pos2::new(x0, by + 50.0), Vec2::new(w, 130.0));
+                    painter.rect_filled(card, 8.0, SURFACE);
+                    fr.text(card.min + Vec2::new(14.0, 28.0), &format!("Band {}", self.selected + 1), 15.0, TEXT);
+                    let nx = fr.toggle(card.left() + 110.0, card.top() + 8.0, &format!("Type: {}", FILTER_NAMES[b.kind]), false, Action::CycleType);
+                    fr.toggle(nx, card.top() + 8.0, "Delete", false, Action::DeleteBand);
+                    fr.text(card.min + Vec2::new(14.0, 76.0),
+                        &format!("Frequency {} Hz    Gain {:+.1} dB    Q {:.2}    Channels {}", b.freq.round(), b.gain, b.q, ["L+R", "L", "R"][b.channels]), 14.0, TEXT);
+                    fr.text(card.min + Vec2::new(14.0, 102.0), "Drag the band's point on the graph to change its frequency and gain.", 12.0, DIM);
+                }
+            }
+
+        } else if self.tab == 1 {
+            // Volume tab (Android VolumeTab), in three columns
+            let cw = (w - 48.0) / 3.0;
+            let (c1, c2, c3) = (x0, x0 + cw + 24.0, x0 + 2.0 * (cw + 24.0));
+            let top = gr.bottom() + 46.0;
+            let mut y = fr.section(c1, top, "Preamp & balance");
+            y = fr.hslider(c1, y, cw, 0, &s, true);
+            y = fr.hslider(c1, y, cw, 1, &s, true);
+            y = fr.section(c1, y + 6.0, "Limiter");
+            fr.toggle(c1, y + 4.0, "Limiter", s.limiter, Action::Limit);
+            y = fr.hslider(c1, y + 40.0, cw, 2, &s, s.limiter);
+            fr.hslider(c1, y, cw, 3, &s, s.limiter);
+            let y = fr.section(c2, top, "Compressor");
+            fr.toggle(c2, y + 4.0, "Dynamic range compression", s.compressor, Action::Compr);
+            let mut y = y + 40.0;
+            for id in 4..9 { y = fr.hslider(c2, y, cw, id, &s, s.compressor); }
+            let mut y = top + 26.0 + 40.0;
+            for id in 9..14 { y = fr.hslider(c3, y, cw, id, &s, s.compressor); }
+            fr.toggle(c3, y + 4.0, "Reset to defaults", false, Action::ResetCompr);
+        } else if self.tab == 3 {
+            // Devices (Android DevicesScreen): the bound preset loads when that output becomes active.
+            let active = self.audio.as_ref().map(|a| a.target.clone()).unwrap_or_default();
+            let mut y = fr.section(x0, gr.bottom() + 46.0, "Devices");
+            fr.text(Pos2::new(x0, y + 14.0), &format!("Now playing through: {}", if active.is_empty() { "-".into() } else { self.label(&active) }), 13.0, ACCENT);
+            y += 26.0;
+            let mut ids: Vec<String> = self.outputs.iter().map(|o| o.0.clone()).collect();
+            ids.extend(self.bindings.keys().filter(|k| !ids.contains(k)).cloned().collect::<Vec<_>>());
+            for id in ids {
+                let connected = self.outputs.iter().any(|o| o.0 == id);
+                let on = id == active;
+                fr.text(Pos2::new(x0, y + 18.0), &format!("{}{}", self.label(&id), if connected { "" } else { "  (not connected)" }), 14.0, if on { ACCENT } else { TEXT });
+                fr.text(Pos2::new(x0, y + 35.0), self.bindings.get(&id).map(String::as_str).unwrap_or("No preset assigned"), 12.0, DIM);
+                let mut bx = x0 + w - 380.0;
+                if connected && !on && self.audio.is_ok() { bx = fr.toggle(bx, y + 6.0, "Play here", false, Action::PlayOn(id.clone())); } else { bx += 92.0; }
+                bx = fr.toggle(bx, y + 6.0, "Assign current preset", false, Action::Bind(id.clone()));
+                if self.bindings.contains_key(&id) { fr.toggle(bx, y + 6.0, "Clear", false, Action::Unbind(id.clone())); }
+                y += 46.0;
             }
         } else {
-            let mut bx = x0;
-            for (i, b) in s.current.bands.iter().enumerate() {
-                bx = fr.toggle(bx, by, &format!("{}: {}", i + 1, hz(b.freq)), i == self.selected, Action::SelectBand(i));
-            }
-            if s.current.bands.len() < 64 { fr.toggle(bx, by, "+ Add band", false, Action::AddBand); }
-            if let Some(b) = s.current.bands.get(self.selected) {
-                let card = Rect::from_min_size(Pos2::new(x0, by + 50.0), Vec2::new(w, 130.0));
-                painter.rect_filled(card, 8.0, SURFACE);
-                fr.text(card.min + Vec2::new(14.0, 28.0), &format!("Band {}", self.selected + 1), 15.0, TEXT);
-                let nx = fr.toggle(card.left() + 110.0, card.top() + 8.0, &format!("Type: {}", FILTER_NAMES[b.kind]), false, Action::CycleType);
-                fr.toggle(nx, card.top() + 8.0, "Delete", false, Action::DeleteBand);
-                fr.text(card.min + Vec2::new(14.0, 76.0),
-                    &format!("Frequency {} Hz    Gain {:+.1} dB    Q {:.2}    Channels {}", b.freq.round(), b.gain, b.q, ["L+R", "L", "R"][b.channels]), 14.0, TEXT);
-                fr.text(card.min + Vec2::new(14.0, 102.0), "Drag the band's point on the graph to change its frequency and gain.", 12.0, DIM);
-            }
+            fr.section(x0, gr.bottom() + 46.0, "Reverb");
+            fr.text(Pos2::new(x0, gr.bottom() + 96.0), "Reverb isn't available on desktop yet: Android uses the phone's built-in reverb effect, which has no desktop equivalent.", 13.0, DIM);
         }
 
         // ---------- input ----------
         let (pressed, down, pos, scroll) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.smooth_scroll_delta.y));
+        let (pressed, down) = if self.naming.is_some() { (false, false) } else { (pressed, down) };
         if let Some(p) = pos {
             if p.x < SIDE_W && scroll.abs() > 0.5 {
                 let max = self.presets.len().saturating_sub(10);
                 self.scroll = if scroll < 0.0 { (self.scroll + 1).min(max) } else { self.scroll.saturating_sub(1) };
             }
         }
-        let Frame { hits, knobs, sliders, .. } = fr;
+        let Frame { hits, knobs, sliders, hsliders, .. } = fr;
         if pressed {
             if let Some(p) = pos {
                 self.drag = Drag::None;
-                if let Some(&(_, k)) = knobs.iter().find(|(r, _)| r.contains(p)) {
+                if let Some(&(_, id)) = hsliders.iter().find(|(r, _)| r.contains(p)) {
+                    self.drag = Drag::HSlider(id);
+                    self.set_hslider(id, &hsliders, p.x);
+                } else if let Some(&(_, k)) = knobs.iter().find(|(r, _)| r.contains(p)) {
                     let v = [s.current.bass, s.current.treble, s.current.preamp][k];
                     self.drag = Drag::Knob(k, p.y, v);
                 } else if let Some(&(_, i, _, _)) = sliders.iter().find(|(r, ..)| r.contains(p)) {
@@ -378,6 +669,7 @@ impl App {
                         if let Some(b) = self.s.current.bands.get_mut(i) { b.freq = f; b.gain = (g * 10.0).round() / 10.0; }
                         self.s.modified = true;
                     }
+                    Drag::HSlider(id) => self.set_hslider(id, &hsliders, p.x),
                     Drag::None => {}
                 }
             }
@@ -387,10 +679,97 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl Drop for App {
+    fn drop(&mut self) { if self.dirty && self.shot.is_none() { self.save_state(); } }
+}
+
+/// Set by the Quit button or a "quit" message: stop audio and exit instead of running in the background.
+static QUIT: AtomicBool = AtomicBool::new(false);
+/// Set when Power EQ is launched again while running: show the window.
+static SHOW: AtomicBool = AtomicBool::new(false);
+/// Local port a second launch uses to reach the running one.
+const PORT: u16 = 47391;
+const HELLO: &str = "power-eq";
+
+/// Become the running copy, or tell the running copy to show itself. Returns false when another
+/// Power EQ took the message (this launch should exit).
+fn single_instance() -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    match TcpListener::bind(("127.0.0.1", PORT)) {
+        Ok(l) => {
+            std::thread::spawn(move || for c in l.incoming().flatten() {
+                let mut c = c;
+                let _ = writeln!(c, "{HELLO}");
+                let mut line = String::new();
+                let _ = BufReader::new(&c).read_line(&mut line);
+                match line.trim() { "show" => SHOW.store(true, Ordering::SeqCst), "quit" => QUIT.store(true, Ordering::SeqCst), _ => {} }
+            });
+            true
+        }
+        Err(_) => {
+            // Something holds the port: only hand over if it's really Power EQ.
+            let Ok(mut c) = TcpStream::connect(("127.0.0.1", PORT)) else { return true };
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            if BufReader::new(&c).read_line(&mut line).is_ok() && line.trim() == HELLO {
+                let msg = if std::env::args().any(|a| a == "--quit") { "quit" } else { "show" };
+                let _ = writeln!(c, "{msg}");
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// The window: a view of the App, which outlives it while Power EQ runs in the background.
+struct Window(Arc<Mutex<App>>);
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) { self.0.lock().unwrap().frame(ui); }
+}
+
+impl App {
+    /// Background work, run on its own thread (a hidden Wayland window may stop drawing): follow the output device, save.
+    fn tick(&mut self) {
+        if tray::TOGGLE.swap(false, Ordering::SeqCst) { self.s.enabled = !self.s.enabled; }
+        // Settings can change without a window (tray, device presets): apply them here too.
+        self.sync_audio();
+        let now = (self.s.enabled, format!("{}{}", self.s.current.name, if self.s.modified { " *" } else { "" }));
+        if self.tray_state.as_ref() != Some(&now) {
+            if let Some(t) = &self.tray { t.set(now.0, &now.1); }
+            self.tray_state = Some(now);
+        }
+        if self.polled_at.elapsed() >= Duration::from_secs(1) {
+            self.polled_at = Instant::now();
+            if let Some(id) = self.audio.as_mut().ok().and_then(|a| a.poll()) { self.outputs = audio::outputs(); self.on_device(&id); }
+            if self.tab == 3 { self.outputs = audio::outputs(); }
+        }
+        if self.dirty && self.shot.is_none() && self.saved_at.elapsed() >= Duration::from_secs(1) { self.save_state(); }
+    }
+
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if QUIT.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        if SHOW.swap(false, Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
         self.paint(ui);
+        self.sync_audio();
+
+        if let Some(mut name) = self.naming.take() {
+            let (mut keep, mut save) = (true, false);
+            egui::Window::new("Save preset").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                let r = ui.text_edit_singleline(&mut name);
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { save = true; }
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() { save = true; }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { keep = false; }
+                });
+            });
+            if save { self.save_preset(&name); } else if keep { self.naming = Some(name); }
+        }
+
+        if self.shot.is_none() { ctx.request_repaint_after(Duration::from_secs(1)); }
 
         // Screenshot mode: draw ~120 frames, save the window picture, exit.
         if let Some(path) = self.shot.clone() {
@@ -422,12 +801,15 @@ impl eframe::App for App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let shot = arg("--screenshot").map(PathBuf::from);
+    let output = arg("--output");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
-        .with_min_inner_size([900.0, 640.0])
-        .with_title("Power EQ — desktop preview");
+        .with_min_inner_size([900.0, 700.0])
+        .with_title("Power EQ")
+        .with_app_id("power-eq"); // matches power-eq.desktop, so the desktop shows its icon
     if shot.is_some() {
         // Don't take focus from whatever the person is doing.
         viewport = viewport.with_active(false);
@@ -445,8 +827,28 @@ fn main() {
             b.with_activate_ignoring_other_apps(false);
         }));
     }
-    if let Err(e) = eframe::run_native("Power EQ", options, Box::new(move |_cc| Ok(Box::new(App::new(shot))))) {
-        eprintln!("Power EQ preview could not open its window: {e}");
-        std::process::exit(1);
+    if shot.is_none() && !single_instance() { return; }
+    let background = shot.is_none();
+    let app = Arc::new(Mutex::new(App::new(shot, output)));
+    let ticker = background.then(|| {
+        let app = app.clone();
+        std::thread::spawn(move || while !QUIT.load(Ordering::SeqCst) {
+            app.lock().unwrap().tick();
+            std::thread::sleep(Duration::from_millis(250));
+        })
+    });
+    loop {
+        let win = app.clone();
+        if let Err(e) = eframe::run_native("Power EQ", options.clone(), Box::new(move |_cc| Ok(Box::new(Window(win))))) {
+            eprintln!("Power EQ could not open its window: {e}");
+            break;
+        }
+        if !background || QUIT.load(Ordering::SeqCst) { break; }
+        // Window closed: keep processing audio until Power EQ is launched again or told to quit.
+        while !SHOW.swap(false, Ordering::SeqCst) && !QUIT.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(250)); }
+        if QUIT.load(Ordering::SeqCst) { break; }
     }
+    QUIT.store(true, Ordering::SeqCst);
+    if let Some(t) = ticker { let _ = t.join(); }
+    drop(app); // saves and gives the output back
 }

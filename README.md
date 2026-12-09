@@ -1,8 +1,39 @@
-# Power EQ — desktop preview
+# Power EQ — desktop
 
-A small desktop preview (Rust + egui) of the [Power EQ Android equalizer](https://github.com/nutthawutkongsopa/power-eq-android). It uses the same filter math, curves, presets and controls, but doesn't process any audio. Formulas and values are documented in that repo's `MECHANICS.md`.
+A system-wide equalizer for Linux and Windows (Rust + egui). It uses the same formulas as the [Power EQ Android app](https://github.com/nutthawutkongsopa/power-eq-android), documented in that repo's `MECHANICS.md`:
 
+- **The same curve:** biquads, graphic layout, Envelope/Cascade, tone, preamp and balance.
+- **The same band layout as the Android `EqEngine`:** 300 bands with edges on the bins of a 4096-sample FFT, each band's gain averaged over its bins and rounded to 0.1 dB.
+- **The same processing chain as Android's DynamicsProcessing:** input gain, FFT-block EQ, two-band compressor, then a linked limiter (ratio 768). Reverb isn't included.
+
+![Equalizer tab](docs/equalizer.png)
+
+## Install (Linux x86_64)
 ```
-cargo run                                   # open the preview
-cargo run -- --screenshot shot.png          # draw ~120 frames, save a picture, exit
+curl -fsSL https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/install.sh | bash
 ```
+This installs the latest release for your user, with no sudo: the program goes in `~/.local/bin/power-eq-desktop`, with an app-menu entry and an icon. It then starts Power EQ. Run the same command again to update. Needs glibc 2.31+ (Ubuntu 20.04, Debian 11 or newer) and PipeWire or PulseAudio (`pactl`, `parec`, `pacat`). On Windows, build it with cargo (see below).
+
+## How audio is routed
+- **Linux (PipeWire or PulseAudio):** on start, Power EQ creates a "Power EQ" output and makes it the default. It processes that audio and plays it on the output that was the default before. On exit, it puts the old default back. If the process is killed, a watchdog does the same within about 1 second. Needs `pactl`, `parec` and `pacat` (pipewire-pulse or pulseaudio-utils).
+- **Windows:** install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as the default playback device. Power EQ reads from CABLE Output and plays on your real device. That's the default device if it isn't CABLE, otherwise the first other device; choose one with `--output`. CABLE and the output must run at the same sample rate.
+
+## Using it
+![Volume tab](docs/volume.png)
+
+- **Tabs:** Equalizer, Volume and Reverb, as on Android. Volume has preamp, balance, the limiter and the compressor, with Android's ranges. Reverb isn't available on desktop yet.
+- **Presets:** **Save** stores the current sound as your own preset (a built-in name gets "(my)" added; saving under an existing name of yours overwrites it). **Delete** removes one of your presets.
+- **Devices:** lists the outputs. **Play here** sends Power EQ to that output. **Assign current preset** binds the preset to that output; it loads whenever that output becomes active. On Linux, picking another output in the desktop's sound menu also moves Power EQ there.
+- **Background and tray:** closing the window keeps the equalizer running, with an icon in the system tray. Click the icon (or launch Power EQ again) to bring the window back. The tray menu has **Show Power EQ**, **Equalizer on** and **Quit**. **Quit** (in the tray, in the window, or `power-eq-desktop --quit`) stops Power EQ and gives the output back. On Linux the tray icon needs a StatusNotifierItem tray: KDE has one; GNOME needs the AppIndicator extension.
+- Settings, your presets and the device assignments are saved in `~/.config/power-eq/state.json` (`%APPDATA%\power-eq\state.json` on Windows).
+
+## Build from source
+```
+cargo run --release                          # run the equalizer (or show the window of the running one)
+cargo run --release -- --quit                # stop the running one
+cargo run --release -- --output Headphones   # play to the device whose name contains "Headphones"
+cargo run -- --screenshot shot.png           # no audio: draw ~120 frames, save a picture, exit
+cargo test                                   # curve + processor tests (a sine through the EQ)
+```
+
+Latency is about 43 ms of EQ (half the 4096-sample block, as on Android) plus about 50 ms of routing.

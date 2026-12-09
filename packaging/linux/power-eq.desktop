@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Power EQ
+Comment=System-wide equalizer
+Exec=@BIN@
+Icon=power-eq
+Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=power-eq
+Terminal=false

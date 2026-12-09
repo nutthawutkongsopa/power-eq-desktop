@@ -102,7 +102,7 @@ pub fn response_db(c: &Coefs, gain_db: f64, f: f64) -> f64 {
     if c.gain_included { 20.0 * m.max(1e-6).log10() } else { m * gain_db }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Band {
     pub kind: usize,
     pub freq: f32,
@@ -128,8 +128,10 @@ impl Eval {
     }
     fn raw(&self, f: f64) -> f64 { response_db(&self.c, self.gain, f) }
     pub fn db(&self, f: f64) -> f64 { if self.silent { 0.0 } else { self.raw(f) } }
+    /// A band at 0 dB has no shape, so flat neighbours don't dilute a raised band (Curve.kt EvalBand.shape).
     fn shape(&self, f: f64) -> f64 {
-        if !self.c.gain_included { magnitude(&self.c, f) }
+        if self.gain.abs() <= 1e-9 { 0.0 }
+        else if !self.c.gain_included { magnitude(&self.c, f) }
         else if self.kind == BAND_PASS_APO { 0.0 }
         else if self.gain.abs() > 1e-9 { (self.raw(f) / self.gain).clamp(0.0, 1.0) }
         else { 0.0 }
@@ -202,7 +204,7 @@ pub fn interp(fs: &[f32], gs: &[f32], f: f32) -> f32 {
 }
 
 // ---------- preset + settings ----------
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[allow(dead_code)]
 pub struct Preset {
     pub name: String,
@@ -223,7 +225,28 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Compressor parameters (Android EqSettings defaults).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Compressor {
+    pub freq: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub ratio: f32,
+    pub threshold_db: f32,
+    pub knee_db: f32,
+    pub noise_gate_db: f32,
+    pub expand_ratio: f32,
+    pub pre_gain_db: f32,
+    pub makeup_db: f32,
+}
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Compressor { freq: 20000.0, attack_ms: 2.5, release_ms: 17.0, ratio: 8.7, threshold_db: -50.0, knee_db: 4.0, noise_gate_db: -90.0, expand_ratio: 1.0, pre_gain_db: 0.0, makeup_db: 35.0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub enabled: bool,
     pub eq: bool,
@@ -240,6 +263,11 @@ pub struct Settings {
     pub current: Preset,
     pub preset_index: usize,
     pub modified: bool,
+    /// -1 (left only) .. 1 (right only).
+    pub balance: f32,
+    pub limiter_threshold_db: f32,
+    pub limiter_release_ms: f32,
+    pub compr: Compressor,
 }
 
 impl Settings {
@@ -265,17 +293,24 @@ impl Settings {
         fs.iter().zip(gains).map(|(&f, g)| Eval { c: coefs(BAND_PASS, f as f64, q, 0.0), gain: g as f64, kind: BAND_PASS, silent: false }).collect()
     }
 
-    /// Displayed curve: EQ + tone (both channels averaged) + preamp.
-    pub fn display_db(&self, freqs: &[f64]) -> Vec<f64> {
+    /// EQ + tone curve in dB for a channel (0 = left, 1 = right), without preamp (Curve.kt curveDb).
+    pub fn curve_db(&self, freqs: &[f64], channel: usize) -> Vec<f64> {
         let tone = self.tone_bands();
         let (eq, env): (Vec<Eval>, bool) = if !self.eq {
             (Vec::new(), false)
         } else if self.current.parametric {
-            (self.current.bands.iter().map(Eval::of).collect(), self.parametric_envelope)
+            let on_ch = |b: &&Band| b.channels == 0 || b.channels == channel + 1;
+            (self.current.bands.iter().filter(on_ch).map(Eval::of).collect(), self.parametric_envelope)
         } else {
             (self.graphic_bands(), self.graphic_envelope)
         };
-        freqs.iter().map(|&f| combine(&eq, f, env) + tone.iter().map(|t| t.db(f)).sum::<f64>() + self.current.preamp as f64).collect()
+        freqs.iter().map(|&f| combine(&eq, f, env) + tone.iter().map(|t| t.db(f)).sum::<f64>()).collect()
+    }
+
+    /// Displayed curve: both channels averaged, plus preamp.
+    pub fn display_db(&self, freqs: &[f64]) -> Vec<f64> {
+        let (l, r) = (self.curve_db(freqs, 0), self.curve_db(freqs, 1));
+        l.iter().zip(&r).map(|(a, b)| (a + b) / 2.0 + self.current.preamp as f64).collect()
     }
 }
 
@@ -291,6 +326,13 @@ mod tests {
     fn peaking_hits_gain() {
         let c = coefs(PEAKING, 1000.0, 1.0, 6.0);
         assert!((response_db(&c, 6.0, 1000.0) - 6.0).abs() < 0.01);
+    }
+    #[test]
+    fn zero_bands_do_not_dilute() {
+        // One +6 dB graphic band among flat ones keeps its full height in Envelope mode.
+        let e: Vec<Eval> = graphic_freqs(10).iter().enumerate()
+            .map(|(i, &f)| Eval::of(&Band::new(BAND_PASS, f, q_for(&graphic_freqs(10)), if i == 5 { 6.0 } else { 0.0 }))).collect();
+        assert!((combine(&e, graphic_freqs(10)[5] as f64, true) - 6.0).abs() < 0.01);
     }
     #[test]
     fn low_pass_tone_scales() {

@@ -2,7 +2,7 @@
 name = "power-eq-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop preview of the Power EQ Android equalizer (same curves, presets and controls)"
+description = "Power EQ for desktop: system-wide equalizer with the same curves, band layout and processing as the Android app"
 
 [[bin]]
 name = "power-eq-desktop"
@@ -11,6 +11,16 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.dev]
 opt-level = 2
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18"
+tray-icon = "0.28"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
