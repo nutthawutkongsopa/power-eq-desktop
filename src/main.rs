@@ -1,9 +1,10 @@
 //! Power EQ for desktop: the Power EQ Android app (github.com/nutthawutkongsopa/power-eq-android)
 //! as a system-wide equalizer, with the same curves, band layout and processing formulas.
 //!
-//!   power-eq-desktop                     run the equalizer
-//!   power-eq-desktop --output <name>     play to this device (default: the current default output)
-//!   power-eq-desktop --screenshot a.png  draw ~120 frames without audio, save the window picture, exit
+//!   power-eq                     run the equalizer (or show the window of the running one)
+//!   power-eq --output <name>     play to this device (default: the current default output)
+//!   power-eq --quit              stop the running Power EQ
+//!   power-eq --screenshot a.png  draw ~120 frames without audio, save the window picture, exit
 
 mod audio;
 mod dsp;

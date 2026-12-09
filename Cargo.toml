@@ -1,11 +1,11 @@
 [package]
 name = "power-eq-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Power EQ for desktop: system-wide equalizer with the same curves, band layout and processing as the Android app"
 
 [[bin]]
-name = "power-eq-desktop"
+name = "power-eq"
 path = "src/main.rs"
 
 [dependencies]

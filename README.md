@@ -12,7 +12,7 @@ A system-wide equalizer for Linux and Windows (Rust + egui). It uses the same fo
 ```
 curl -fsSL https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/install.sh | bash
 ```
-This installs the latest release for your user, with no sudo: the program goes in `~/.local/bin/power-eq-desktop`, with an app-menu entry and an icon. It then starts Power EQ. Run the same command again to update. Needs glibc 2.31+ (Ubuntu 20.04, Debian 11 or newer) and PipeWire or PulseAudio (`pactl`, `parec`, `pacat`). On Windows, build it with cargo (see below).
+This installs the latest release for your user, with no sudo: the program goes in `~/.local/bin/power-eq`, so you can run `power-eq` from a terminal, with an app-menu entry and an icon. It then starts Power EQ. Run the same command again to update. Needs glibc 2.31+ (Ubuntu 20.04, Debian 11 or newer) and PipeWire or PulseAudio (`pactl`, `parec`, `pacat`). On Windows, build it with cargo (see below).
 
 ## How audio is routed
 - **Linux (PipeWire or PulseAudio):** on start, Power EQ creates a "Power EQ" output and makes it the default. It processes that audio and plays it on the output that was the default before. On exit, it puts the old default back. If the process is killed, a watchdog does the same within about 1 second. Needs `pactl`, `parec` and `pacat` (pipewire-pulse or pulseaudio-utils).
@@ -24,7 +24,7 @@ This installs the latest release for your user, with no sudo: the program goes i
 - **Tabs:** Equalizer, Volume and Reverb, as on Android. Volume has preamp, balance, the limiter and the compressor, with Android's ranges. Reverb isn't available on desktop yet.
 - **Presets:** **Save** stores the current sound as your own preset (a built-in name gets "(my)" added; saving under an existing name of yours overwrites it). **Delete** removes one of your presets.
 - **Devices:** lists the outputs. **Play here** sends Power EQ to that output. **Assign current preset** binds the preset to that output; it loads whenever that output becomes active. On Linux, picking another output in the desktop's sound menu also moves Power EQ there.
-- **Background and tray:** closing the window keeps the equalizer running, with an icon in the system tray. Click the icon (or launch Power EQ again) to bring the window back. The tray menu has **Show Power EQ**, **Equalizer on** and **Quit**. **Quit** (in the tray, in the window, or `power-eq-desktop --quit`) stops Power EQ and gives the output back. On Linux the tray icon needs a StatusNotifierItem tray: KDE has one; GNOME needs the AppIndicator extension.
+- **Background and tray:** closing the window keeps the equalizer running, with an icon in the system tray. Click the icon (or launch Power EQ again) to bring the window back. The tray menu has **Show Power EQ**, **Equalizer on** and **Quit**. **Quit** (in the tray, in the window, or `power-eq --quit`) stops Power EQ and gives the output back. On Linux the tray icon needs a StatusNotifierItem tray: KDE has one; GNOME needs the AppIndicator extension.
 - Settings, your presets and the device assignments are saved in `~/.config/power-eq/state.json` (`%APPDATA%\power-eq\state.json` on Windows).
 
 ## Build from source

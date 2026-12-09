@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO="nutthawutkongsopa/power-eq-desktop"
 BIN_DIR="$HOME/.local/bin"
-BIN="$BIN_DIR/power-eq-desktop"
+BIN="$BIN_DIR/power-eq"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -27,14 +27,17 @@ curl -fSL --progress-bar "$url" -o "$tmp/power-eq.tar.gz"
 tar -xzf "$tmp/power-eq.tar.gz" -C "$tmp"
 
 # A running copy holds the output device: quit it before replacing the binary, start the new one after.
-if pgrep -x power-eq-deskto >/dev/null; then
+# (power-eq-deskto: the name before 0.1.1, cut to 15 characters by the kernel.)
+running() { pgrep -x power-eq >/dev/null || pgrep -x power-eq-deskto >/dev/null; }
+if running; then
     say "Stopping the running Power EQ"
-    "$tmp/power-eq-desktop" --quit || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x power-eq-deskto >/dev/null || break; sleep 0.5; done
+    "$tmp/power-eq" --quit || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do running || break; sleep 0.5; done
 fi
 
 say "Installing to $BIN"
-install -Dm755 "$tmp/power-eq-desktop" "$BIN"
+install -Dm755 "$tmp/power-eq" "$BIN"
+rm -f "$BIN_DIR/power-eq-desktop" # old name
 install -Dm644 "$tmp/power-eq.svg" "$DATA/icons/hicolor/scalable/apps/power-eq.svg"
 sed "s|@BIN@|$BIN|" "$tmp/power-eq.desktop" > "$tmp/power-eq.desktop.out"
 install -Dm644 "$tmp/power-eq.desktop.out" "$DATA/applications/power-eq.desktop"
