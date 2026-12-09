@@ -1,8 +1,8 @@
-//! Open EQ — desktop preview of the Android equalizer app (in `eq/`).
+//! Power EQ — desktop preview of the Power EQ Android app (github.com/nutthawutkongsopa/power-eq-android).
 //! Same curves, presets and controls as the phone's main screen; no audio processing.
 //!
-//!   openeq-preview                     open the preview
-//!   openeq-preview --screenshot a.png  draw ~120 frames, save the window picture, exit
+//!   power-eq-desktop                     open the preview
+//!   power-eq-desktop --screenshot a.png  draw ~120 frames, save the window picture, exit
 
 mod dsp;
 mod presets;
@@ -427,7 +427,7 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([900.0, 640.0])
-        .with_title("Open EQ — desktop preview");
+        .with_title("Power EQ — desktop preview");
     if shot.is_some() {
         // Don't take focus from whatever the person is doing.
         viewport = viewport.with_active(false);
@@ -445,8 +445,8 @@ fn main() {
             b.with_activate_ignoring_other_apps(false);
         }));
     }
-    if let Err(e) = eframe::run_native("Open EQ", options, Box::new(move |_cc| Ok(Box::new(App::new(shot))))) {
-        eprintln!("Open EQ preview could not open its window: {e}");
+    if let Err(e) = eframe::run_native("Power EQ", options, Box::new(move |_cc| Ok(Box::new(App::new(shot))))) {
+        eprintln!("Power EQ preview could not open its window: {e}");
         std::process::exit(1);
     }
 }

@@ -1,4 +1,4 @@
-//! Filter math and curve building — the same rules as the Android app (see MECHANICS.md).
+//! Filter math and curve building — the same rules as the Android app (see MECHANICS.md in power-eq-android).
 
 use std::f64::consts::PI;
 

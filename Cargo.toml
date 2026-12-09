@@ -1,11 +1,11 @@
 [package]
-name = "openeq-preview"
+name = "power-eq-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop preview of the Open EQ Android equalizer (same curves, presets and controls)"
+description = "Desktop preview of the Power EQ Android equalizer (same curves, presets and controls)"
 
 [[bin]]
-name = "openeq-preview"
+name = "power-eq-desktop"
 path = "src/main.rs"
 
 [dependencies]

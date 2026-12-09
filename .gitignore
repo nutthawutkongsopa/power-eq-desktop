@@ -1,9 +1,2 @@
-.gradle/
-build/
-eq/build/
-local.properties
-.idea/
-*.iml
-.kotlin/
-shots/
 target/
+shots/

@@ -1,4 +1,4 @@
-//! Built-in presets, read from the original's preset table (see MECHANICS.md "Built-in presets").
+//! Built-in presets, read from the original's preset table (see MECHANICS.md in power-eq-android "Built-in presets").
 
 use crate::dsp::*;
 
