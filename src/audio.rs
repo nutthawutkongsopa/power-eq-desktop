@@ -10,9 +10,19 @@ pub struct Shared {
     pub params: Mutex<Arc<Params>>,
     /// Set by the audio side when something goes wrong after start.
     pub error: Mutex<Option<String>>,
+    /// When the last buffer underrun/overrun happened: a glitch, not a failure (audio keeps
+    /// playing), so it's shown only for a few seconds instead of staying as an error.
+    pub glitch_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Shared {
+    pub fn new(params: Arc<Params>) -> Self {
+        Shared { params: Mutex::new(params), error: Mutex::new(None), glitch_at: Mutex::new(None) }
+    }
+    /// True while a glitch happened within `secs` seconds.
+    pub fn glitched_within(&self, secs: u64) -> bool {
+        self.glitch_at.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() < secs)
+    }
     fn latest(&self, proc: &mut Processor) {
         let p = self.params.lock().unwrap().clone();
         if !Arc::ptr_eq(&p, proc.params()) { proc.set(p); }
@@ -203,6 +213,12 @@ mod imp {
 
     fn name(d: &cpal::Device) -> String { d.description().map(|x| x.name().to_string()).unwrap_or_default() }
 
+    /// Stream error callback: an xrun (WASAPI's data discontinuity) is a passing glitch;
+    /// anything else stops the stream and stays shown.
+    fn report(s: &Shared, err: cpal::Error) {
+        if matches!(err.kind(), cpal::ErrorKind::Xrun) { *s.glitch_at.lock().unwrap() = Some(std::time::Instant::now()); } else { s.fail(err); }
+    }
+
     /// VB-Cable's endpoints. A second cable's playback side can be named
     /// "Speakers (2- VB-Audio Virtual Cable)", so match the driver name, not only "CABLE".
     fn is_cable(n: &str) -> bool { n.contains("CABLE") || n.contains("VB-Audio") }
@@ -253,7 +269,7 @@ mod imp {
             q.extend(&buf);
             // The two devices run on separate clocks: drop the oldest audio rather than drift behind.
             while q.len() > max { q.pop_front(); }
-        }, { let s = shared.clone(); move |err| s.fail(err) }, None).map_err(e)?;
+        }, { let s = shared.clone(); move |err| report(&s, err) }, None).map_err(e)?;
         ins.play().map_err(e)?;
         Ok((ins, rate))
     }
@@ -276,7 +292,7 @@ mod imp {
                 fr[0] = l;
                 if ocn > 1 { fr[1] = r; }
             }
-        }, move |err| s.fail(err), None).map_err(e)?;
+        }, move |err| report(&s, err), None).map_err(e)?;
         st.play().map_err(e)?;
         Ok(st)
     }

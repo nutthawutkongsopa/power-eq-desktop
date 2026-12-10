@@ -161,7 +161,7 @@ impl App {
         let listen = input.or_else(|| saved_input.clone());
         let input = saved_input;
         s.preset_index = presets.iter().position(|p| p.name == s.current.name).unwrap_or(usize::MAX);
-        let shared = Arc::new(audio::Shared { params: Mutex::new(Arc::new(engine::Params::new(&s, 48000.0))), error: Mutex::new(None) });
+        let shared = Arc::new(audio::Shared::new(Arc::new(engine::Params::new(&s, 48000.0))));
         let audio = if shot.is_some() { Err("audio off in screenshot mode".into()) } else { audio::start(shared.clone(), output, listen) };
         let rate = audio.as_ref().map(|a| a.rate).unwrap_or(48000.0);
         let mut app = App {
@@ -247,6 +247,7 @@ impl App {
 
     fn audio_status(&self) -> String {
         if let Some(e) = self.shared.error.lock().unwrap().clone() { return format!("Audio: {e}"); }
+        if self.shared.glitched_within(5) { return "Audio glitch (buffer underrun), still playing".into(); }
         match &self.audio { Ok(a) => format!("Playing on {}", self.label(&a.target)), Err(e) => format!("Audio: {e}") }
     }
 
