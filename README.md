@@ -62,3 +62,6 @@ cargo test                                   # curve + processor tests (a sine t
 ```
 
 Latency is about 43 ms of EQ (half the 4096-sample block, as on Android) plus about 50 ms of routing.
+
+## License
+Apache License 2.0 — see [LICENSE](LICENSE). You may use, modify and redistribute it, including commercially, as long as you keep the [NOTICE](NOTICE) file (credit to the original Power EQ project) and the license, and mark the files you changed.

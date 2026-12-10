@@ -2,6 +2,7 @@
 name = "power-eq-desktop"
 version = "0.1.5"
 edition = "2021"
+license = "Apache-2.0"
 description = "Power EQ for desktop: system-wide equalizer with the same curves, band layout and processing as the Android app"
 
 [[bin]]
