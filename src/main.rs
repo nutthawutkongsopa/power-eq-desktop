@@ -998,6 +998,8 @@ fn main() {
         }));
     }
     if shot.is_none() && !single_instance() { return; }
+    // --quit with no Power EQ running: nothing to stop, so don't start one.
+    if args.iter().any(|a| a == "--quit") { return; }
     let background = shot.is_none();
     let app = Arc::new(Mutex::new(App::new(shot, output, input)));
     let ticker = background.then(|| {
