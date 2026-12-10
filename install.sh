@@ -39,7 +39,8 @@ say "Installing to $BIN"
 install -Dm755 "$tmp/power-eq" "$BIN"
 rm -f "$BIN_DIR/power-eq-desktop" # old name
 install -Dm644 "$tmp/power-eq.svg" "$DATA/icons/hicolor/scalable/apps/power-eq.svg"
-sed "s|@BIN@|$BIN|" "$tmp/power-eq.desktop" > "$tmp/power-eq.desktop.out"
+# Absolute icon path: icon themes resolve "power-eq" by dropping the suffix to "power" (a battery in some themes).
+sed -e "s|@BIN@|$BIN|" -e "s|^Icon=.*|Icon=$DATA/icons/hicolor/scalable/apps/power-eq.svg|" "$tmp/power-eq.desktop" > "$tmp/power-eq.desktop.out"
 install -Dm644 "$tmp/power-eq.desktop.out" "$DATA/applications/power-eq.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
 # KDE matches windows to apps through its own cache; without this the taskbar shows a guessed icon.
