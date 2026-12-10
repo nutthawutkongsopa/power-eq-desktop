@@ -20,9 +20,9 @@ impl Shared {
     fn fail(&self, e: impl ToString) { *self.error.lock().unwrap() = Some(e.to_string()); }
 }
 
-pub use imp::{outputs, start, Backend};
+pub use imp::{inputs, outputs, start, Backend};
 
-/// A real output device: (id, label).
+/// A device: (id, label).
 pub type Output = (String, String);
 
 #[cfg(not(windows))]
@@ -45,6 +45,8 @@ mod imp {
         pub rate: f64,
         /// Output device id (sink name) the EQ plays to.
         pub target: String,
+        /// Input device id; empty: Linux always records Power EQ's own sink.
+        pub source: String,
         module: String,
         stop: Arc<AtomicBool>,
         rec: Child,
@@ -68,6 +70,9 @@ mod imp {
         out
     }
 
+    /// Linux records Power EQ's own sink, so there's no input to choose.
+    pub fn inputs() -> Vec<Output> { Vec::new() }
+
     fn spawn_play(target: &str) -> Result<Child, String> {
         Command::new("pacat").args(["--playback", "-d", target, "--latency-msec=30", "--client-name=Power EQ"]).args(FMT)
             .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|e| format!("pacat: {e}"))
@@ -75,7 +80,7 @@ mod imp {
 
     const FMT: [&str; 4] = ["--format=float32le", "--rate=48000", "--channels=2", "--raw"];
 
-    pub fn start(shared: Arc<Shared>, output: Option<String>) -> Result<Backend, String> {
+    pub fn start(shared: Arc<Shared>, output: Option<String>, _input: Option<String>) -> Result<Backend, String> {
         // A previous run that was killed may have left its sink behind.
         for line in pactl(&["list", "short", "modules"])?.lines() {
             if line.contains(&format!("sink_name={SINK}")) {
@@ -94,7 +99,7 @@ mod imp {
         let play = Arc::new(Mutex::new(spawn_play(&target)?));
         let mut src = rec.stdout.take().unwrap();
         let mut b = Backend {
-            rate: RATE as f64, target, module, stop: Arc::new(AtomicBool::new(false)),
+            rate: RATE as f64, target, source: String::new(), module, stop: Arc::new(AtomicBool::new(false)),
             rec, play: play.clone(), watchdog: None, shared: shared.clone(),
         };
         pactl(&["set-default-sink", SINK])?;
@@ -144,6 +149,8 @@ mod imp {
             Ok(())
         }
 
+        pub fn set_input(&mut self, _id: &str) -> Result<(), String> { Err("the input can't be changed on Linux".into()) }
+
         /// Called about once a second: when someone picks another default output (e.g. in the
         /// desktop's sound menu), play there instead and make Power EQ the default again.
         /// Also moves off an output that disappeared. Returns the new output when it changed.
@@ -186,7 +193,9 @@ mod imp {
         pub rate: f64,
         /// Output device name the EQ plays to.
         pub target: String,
-        _input: cpal::Stream,
+        /// Input device name the EQ listens to.
+        pub source: String,
+        input: cpal::Stream,
         output: cpal::Stream,
         ring: Arc<Mutex<VecDeque<f32>>>,
         shared: Arc<Shared>,
@@ -194,10 +203,59 @@ mod imp {
 
     fn name(d: &cpal::Device) -> String { d.description().map(|x| x.name().to_string()).unwrap_or_default() }
 
+    /// VB-Cable's endpoints. A second cable's playback side can be named
+    /// "Speakers (2- VB-Audio Virtual Cable)", so match the driver name, not only "CABLE".
+    fn is_cable(n: &str) -> bool { n.contains("CABLE") || n.contains("VB-Audio") }
+
     /// Output devices other than VB-Cable.
     pub fn outputs() -> Vec<Output> {
         let Ok(devs) = cpal::default_host().output_devices() else { return Vec::new() };
-        devs.map(|d| name(&d)).filter(|n| !n.contains("CABLE")).map(|n| (n.clone(), n)).collect()
+        devs.map(|d| name(&d)).filter(|n| !is_cable(n)).map(|n| (n.clone(), n)).collect()
+    }
+
+    /// Capture devices Power EQ can listen to, VB-Cable's outputs first.
+    pub fn inputs() -> Vec<Output> {
+        let Ok(devs) = cpal::default_host().input_devices() else { return Vec::new() };
+        let mut v: Vec<String> = devs.map(|d| name(&d)).collect();
+        v.sort_by_key(|n| !n.contains("CABLE Output"));
+        v.into_iter().map(|n| (n.clone(), n)).collect()
+    }
+
+    /// "(2- VB-Audio Virtual Cable)": what a cable's playback and capture sides share in their names.
+    fn suffix(n: &str) -> &str { n.find('(').map_or("", |i| &n[i..]) }
+
+    /// The CABLE Output paired with the default playback device when that is a cable
+    /// (there can be more than one cable), else the first CABLE Output.
+    fn default_input(host: &cpal::Host) -> Option<cpal::Device> {
+        let ins: Vec<cpal::Device> = host.input_devices().ok()?.filter(|d| name(d).contains("CABLE Output")).collect();
+        let def = host.default_output_device().map(|d| name(&d)).filter(|n| is_cable(n));
+        let i = def.and_then(|n| ins.iter().position(|d| suffix(&name(d)) == suffix(&n))).unwrap_or(0);
+        ins.into_iter().nth(i)
+    }
+
+    /// Input stream: reads `dev`, runs the processor and fills the ring (stereo). Returns it with its rate.
+    fn record(dev: &cpal::Device, ring: Arc<Mutex<VecDeque<f32>>>, shared: &Arc<Shared>) -> Result<(cpal::Stream, f64), String> {
+        let e = |e: cpal::Error| e.to_string();
+        let ic = dev.default_input_config().map_err(e)?;
+        if ic.sample_format() != SampleFormat::F32 { return Err("devices must use 32-bit float (WASAPI shared mode)".into()); }
+        let rate = ic.sample_rate() as f64;
+        let icn = ic.channels() as usize;
+        let max = (rate * 0.2) as usize * 2;
+        let s = shared.clone();
+        let mut proc = Processor::new(shared.params.lock().unwrap().clone());
+        let mut buf = Vec::new();
+        let ins = dev.build_input_stream::<f32, _, _>(ic.config(), move |data, _| {
+            buf.clear();
+            for fr in data.chunks(icn) { buf.push(fr[0]); buf.push(*fr.get(1).unwrap_or(&fr[0])); }
+            s.latest(&mut proc);
+            proc.process(&mut buf);
+            let mut q = ring.lock().unwrap();
+            q.extend(&buf);
+            // The two devices run on separate clocks: drop the oldest audio rather than drift behind.
+            while q.len() > max { q.pop_front(); }
+        }, { let s = shared.clone(); move |err| s.fail(err) }, None).map_err(e)?;
+        ins.play().map_err(e)?;
+        Ok((ins, rate))
     }
 
     /// Output stream draining the ring (stereo) into `dev`; checks it runs at `rate`.
@@ -206,7 +264,7 @@ mod imp {
         let oc = dev.default_output_config().map_err(e)?;
         if oc.sample_format() != SampleFormat::F32 { return Err("devices must use 32-bit float (WASAPI shared mode)".into()); }
         if oc.sample_rate() as f64 != rate {
-            return Err(format!("CABLE runs at {rate} Hz and {} at {} Hz: set both to the same rate in Sound settings", name(dev), oc.sample_rate()));
+            return Err(format!("the input runs at {rate} Hz and {} at {} Hz: set both to the same rate in Sound settings", name(dev), oc.sample_rate()));
         }
         let ocn = oc.channels() as usize;
         let s = shared.clone();
@@ -232,42 +290,43 @@ mod imp {
             Ok(())
         }
 
+        /// Listen to another capture device. The output is reopened when the rates differ,
+        /// and must accept the new rate.
+        pub fn set_input(&mut self, id: &str) -> Result<(), String> {
+            let host = cpal::default_host();
+            let dev = host.input_devices().map_err(|e| e.to_string())?.find(|d| name(d) == id).ok_or(format!("{id} not found"))?;
+            let rate = dev.default_input_config().map_err(|e| e.to_string())?.sample_rate() as f64;
+            if rate != self.rate {
+                let out = host.output_devices().map_err(|e| e.to_string())?.find(|d| name(d) == self.target).ok_or(format!("{} not found", self.target))?;
+                self.output = play(&out, rate, self.ring.clone(), &self.shared)?;
+                self.rate = rate;
+            }
+            self.ring.lock().unwrap().clear();
+            self.input = record(&dev, self.ring.clone(), &self.shared)?.0;
+            self.source = id.to_string();
+            *self.shared.error.lock().unwrap() = None;
+            Ok(())
+        }
+
         /// Windows apps follow the default device (CABLE Input), so there's nothing to follow here.
         pub fn poll(&mut self) -> Option<String> { None }
     }
 
-    pub fn start(shared: Arc<Shared>, output: Option<String>) -> Result<Backend, String> {
+    /// `input`: a saved or --input device name; when no device matches, the cable is used.
+    pub fn start(shared: Arc<Shared>, output: Option<String>, input: Option<String>) -> Result<Backend, String> {
         let host = cpal::default_host();
         let e = |e: cpal::Error| e.to_string();
-        let input = host.input_devices().map_err(e)?.find(|d| name(d).contains("CABLE Output"))
+        let chosen = input.and_then(|i| host.input_devices().ok()?.find(|d| name(d).contains(i.as_str())));
+        let input = chosen.or_else(|| default_input(&host))
             .ok_or("VB-Audio Virtual Cable not found. Install it, then set \"CABLE Input\" as the default playback device.")?;
         let outs: Vec<cpal::Device> = host.output_devices().map_err(e)?.collect();
         let out = match &output {
             Some(o) => outs.into_iter().find(|d| name(d).contains(o.as_str())),
-            None => host.default_output_device().filter(|d| !name(d).contains("CABLE")).or_else(|| outs.into_iter().find(|d| !name(d).contains("CABLE"))),
+            None => host.default_output_device().filter(|d| !is_cable(&name(d))).or_else(|| outs.into_iter().find(|d| !is_cable(&name(d)))),
         }.ok_or("no output device found (use --output <name>)")?;
-        let ic = input.default_input_config().map_err(e)?;
-        if ic.sample_format() != SampleFormat::F32 { return Err("devices must use 32-bit float (WASAPI shared mode)".into()); }
-        let rate = ic.sample_rate() as f64;
-        let icn = ic.channels() as usize;
         let ring = Arc::new(Mutex::new(VecDeque::<f32>::new()));
-        let max = (rate * 0.2) as usize * 2;
-
-        let (r, s) = (ring.clone(), shared.clone());
-        let mut proc = Processor::new(shared.params.lock().unwrap().clone());
-        let mut buf = Vec::new();
-        let ins = input.build_input_stream::<f32, _, _>(ic.config(), move |data, _| {
-            buf.clear();
-            for fr in data.chunks(icn) { buf.push(fr[0]); buf.push(*fr.get(1).unwrap_or(&fr[0])); }
-            s.latest(&mut proc);
-            proc.process(&mut buf);
-            let mut q = r.lock().unwrap();
-            q.extend(&buf);
-            // The two devices run on separate clocks: drop the oldest audio rather than drift behind.
-            while q.len() > max { q.pop_front(); }
-        }, { let s = shared.clone(); move |err| s.fail(err) }, None).map_err(e)?;
-        ins.play().map_err(e)?;
+        let (ins, rate) = record(&input, ring.clone(), &shared)?;
         let output = play(&out, rate, ring.clone(), &shared)?;
-        Ok(Backend { rate, target: name(&out), _input: ins, output, ring, shared })
+        Ok(Backend { rate, target: name(&out), source: name(&input), input: ins, output, ring, shared })
     }
 }

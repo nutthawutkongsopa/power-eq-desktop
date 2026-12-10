@@ -3,6 +3,7 @@
 //!
 //!   power-eq                     run the equalizer (or show the window of the running one)
 //!   power-eq --output <name>     play to this device (default: the current default output)
+//!   power-eq --input <name>      Windows: listen to this capture device (default: VB-Cable's CABLE Output)
 //!   power-eq --quit              stop the running Power EQ
 //!   power-eq --screenshot a.png  draw ~120 frames without audio, save the window picture, exit
 
@@ -30,7 +31,7 @@ const ACCENT: Color32 = Color32::from_rgb(0x22, 0xC3, 0xE6);
 const SECOND: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
 const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEC, 0xEF);
 const DIM: Color32 = Color32::from_rgb(0x8A, 0x94, 0x9C);
-const SIDE_W: f32 = 250.0;
+const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -43,6 +44,7 @@ enum Drag {
 
 enum Action {
     Preset(usize),
+    Picker,
     Power,
     Eq,
     Tone,
@@ -53,6 +55,7 @@ enum Action {
     SavePreset,
     DeletePreset,
     PlayOn(String),
+    ListenTo(String),
     Bind(String),
     Unbind(String),
     ResetCompr,
@@ -67,7 +70,8 @@ enum Action {
 struct App {
     s: Settings,
     presets: Vec<Preset>,
-    scroll: usize,
+    /// The Presets page while it's open (Android PresetsScreen).
+    picker: Option<Picker>,
     selected: usize,
     drag: Drag,
     shot: Option<PathBuf>,
@@ -82,6 +86,10 @@ struct App {
     /// Device id -> preset name, loaded when that device becomes the output (Android EqStore.bind).
     bindings: BTreeMap<String, String>,
     outputs: Vec<audio::Output>,
+    /// Capture devices to listen to (Windows only; empty on Linux).
+    inputs: Vec<audio::Output>,
+    /// The input picked in Devices, kept between runs.
+    input: Option<String>,
     /// Name typed in the "Save preset" dialog while it's open.
     naming: Option<String>,
     dirty: bool,
@@ -92,12 +100,24 @@ struct App {
     tray_state: Option<(bool, String)>,
 }
 
+/// Presets page state: the search text and the filter chips (User, Built-in, Graphic, Parametric).
+#[derive(Default)]
+struct Picker {
+    query: String,
+    filters: [bool; 4],
+    focused: bool,
+    /// The user preset whose Delete was clicked once and now asks for a second click.
+    confirm: Option<usize>,
+}
+
 /// What's kept between runs.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct State {
     settings: Settings,
     user_presets: Vec<Preset>,
     bindings: BTreeMap<String, String>,
+    #[serde(default)]
+    input: Option<String>,
 }
 
 fn state_path() -> Option<PathBuf> {
@@ -122,7 +142,7 @@ fn load_state() -> Option<State> {
 }
 
 impl App {
-    fn new(shot: Option<PathBuf>, output: Option<String>) -> Self {
+    fn new(shot: Option<PathBuf>, output: Option<String>, input: Option<String>) -> Self {
         let mut presets = presets::all();
         let flat = presets.iter().position(|p| p.name == "Flat").unwrap_or(0);
         let saved = if shot.is_some() { None } else { load_state() };
@@ -133,19 +153,22 @@ impl App {
             current: presets[flat].clone(), preset_index: flat, modified: false,
             balance: 0.0, limiter_threshold_db: 0.0, limiter_release_ms: 75.0, compr: Compressor::default(),
         };
-        let (mut s, bindings) = match saved {
-            Some(st) => { presets.extend(st.user_presets); (st.settings, st.bindings) }
-            None => (default, BTreeMap::new()),
+        let (mut s, bindings, saved_input) = match saved {
+            Some(st) => { presets.extend(st.user_presets); (st.settings, st.bindings, st.input) }
+            None => (default, BTreeMap::new(), None),
         };
+        // --input applies to this run only, like --output; the Devices choice is what's kept.
+        let listen = input.or_else(|| saved_input.clone());
+        let input = saved_input;
         s.preset_index = presets.iter().position(|p| p.name == s.current.name).unwrap_or(usize::MAX);
         let shared = Arc::new(audio::Shared { params: Mutex::new(Arc::new(engine::Params::new(&s, 48000.0))), error: Mutex::new(None) });
-        let audio = if shot.is_some() { Err("audio off in screenshot mode".into()) } else { audio::start(shared.clone(), output) };
+        let audio = if shot.is_some() { Err("audio off in screenshot mode".into()) } else { audio::start(shared.clone(), output, listen) };
         let rate = audio.as_ref().map(|a| a.rate).unwrap_or(48000.0);
         let mut app = App {
-            s, presets, scroll: 0, selected: 0, drag: Drag::None,
+            s, presets, picker: None, selected: 0, drag: Drag::None,
             shot, frames: 0, shot_requested: false, shot_done: Arc::new(AtomicBool::new(false)),
             shared, audio, rate, applied: None, tab: 0,
-            bindings, outputs: audio::outputs(), naming: None, dirty: false, saved_at: Instant::now(), polled_at: Instant::now(),
+            bindings, outputs: audio::outputs(), inputs: audio::inputs(), input, naming: None, dirty: false, saved_at: Instant::now(), polled_at: Instant::now(),
             tray: None, tray_state: None,
         };
         if app.shot.is_none() { app.tray = tray::start(); }
@@ -164,7 +187,7 @@ impl App {
 
     fn save_state(&mut self) {
         let Some(path) = state_path() else { return };
-        let st = State { settings: self.s.clone(), user_presets: self.presets.iter().filter(|p| !p.built_in).cloned().collect(), bindings: self.bindings.clone() };
+        let st = State { settings: self.s.clone(), user_presets: self.presets.iter().filter(|p| !p.built_in).cloned().collect(), bindings: self.bindings.clone(), input: self.input.clone() };
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         // Write then rename, so a crash mid-write can't leave a half file.
         let tmp = path.with_extension("json.tmp");
@@ -173,6 +196,22 @@ impl App {
         }
         self.dirty = false;
         self.saved_at = Instant::now();
+    }
+
+    /// Remove user preset `i` and its device assignments; built-in presets stay.
+    /// Deleting the current preset keeps its sound as an unsaved ("*") working copy.
+    fn delete_preset(&mut self, i: usize) {
+        let Some(p) = self.presets.get(i).filter(|p| !p.built_in) else { return };
+        let name = p.name.clone();
+        self.presets.remove(i);
+        self.bindings.retain(|_, v| *v != name);
+        if i == self.s.preset_index {
+            self.s.preset_index = usize::MAX;
+            self.s.modified = true;
+        } else if i < self.s.preset_index && self.s.preset_index != usize::MAX {
+            self.s.preset_index -= 1;
+        }
+        self.dirty = true;
     }
 
     /// Save the working preset as a user preset (Android EqStore.saveCurrentAs); same name overwrites.
@@ -208,7 +247,7 @@ impl App {
 
     fn audio_status(&self) -> String {
         if let Some(e) = self.shared.error.lock().unwrap().clone() { return format!("Audio: {e}"); }
-        match &self.audio { Ok(a) => format!("Power EQ \u{2192} {}", self.label(&a.target)), Err(e) => format!("Audio: {e}") }
+        match &self.audio { Ok(a) => format!("Playing on {}", self.label(&a.target)), Err(e) => format!("Audio: {e}") }
     }
 
     fn set_graphic_gain(&mut self, i: usize, g: f32) {
@@ -243,31 +282,37 @@ impl App {
     fn act(&mut self, a: Action) {
         match a {
             Action::Preset(i) => { self.s.current = self.presets[i].clone(); self.s.preset_index = i; self.s.modified = false; self.selected = 0; }
+            Action::Picker => self.picker = Some(Picker { filters: [true; 4], ..Default::default() }),
             Action::Power => self.s.enabled = !self.s.enabled,
             Action::Eq => self.s.eq = !self.s.eq,
             Action::Tone => self.s.tone = !self.s.tone,
             Action::Limit => self.s.limiter = !self.s.limiter,
             Action::Compr => self.s.compressor = !self.s.compressor,
             Action::Quit => QUIT.store(true, Ordering::SeqCst),
-            Action::Tab(t) => { self.tab = t; if t == 3 { self.outputs = audio::outputs(); } }
+            Action::Tab(t) => { self.tab = t; if t == 3 { self.outputs = audio::outputs(); self.inputs = audio::inputs(); } }
             Action::SavePreset => {
                 let n = &self.s.current.name;
                 let user = self.presets.get(self.s.preset_index).is_some_and(|p| !p.built_in);
                 self.naming = Some(if user { n.clone() } else { format!("{n} (my)") });
             }
-            Action::DeletePreset => {
-                if let Some(p) = self.presets.get(self.s.preset_index).filter(|p| !p.built_in) {
-                    let name = p.name.clone();
-                    self.presets.remove(self.s.preset_index);
-                    self.bindings.retain(|_, v| *v != name);
-                    self.s.preset_index = usize::MAX;
-                    self.s.modified = true;
-                    self.dirty = true;
-                }
-            }
+            Action::DeletePreset => self.delete_preset(self.s.preset_index),
             Action::PlayOn(id) => {
                 if let Ok(a) = &mut self.audio {
                     match a.set_output(&id) { Ok(()) => self.on_device(&id), Err(e) => *self.shared.error.lock().unwrap() = Some(e) }
+                }
+            }
+            Action::ListenTo(id) => {
+                if let Ok(a) = &mut self.audio {
+                    match a.set_input(&id) {
+                        Ok(()) => {
+                            // The input's rate may differ: rebuild the band gains for it.
+                            self.rate = a.rate;
+                            self.applied = None;
+                            self.input = Some(id);
+                            self.dirty = true;
+                        }
+                        Err(e) => *self.shared.error.lock().unwrap() = Some(e),
+                    }
                 }
             }
             Action::Bind(id) => { self.bindings.insert(id, self.s.current.name.clone()); self.dirty = true; }
@@ -384,6 +429,29 @@ impl<'a> Frame<'a> {
         self.text(Pos2::new(x, y + 18.0), title, 14.0, ACCENT);
         y + 26.0
     }
+    /// `s` cut with "..." so it fits in `max_w` at this size.
+    fn fit(&self, s: &str, size: f32, max_w: f32) -> String {
+        let width = |t: &str| self.p.layout_no_wrap(t.to_string(), FontId::proportional(size), TEXT).size().x;
+        if width(s) <= max_w { return s.to_string(); }
+        let mut t: Vec<char> = s.chars().collect();
+        while !t.is_empty() && width(&format!("{}...", t.iter().collect::<String>())) > max_w { t.pop(); }
+        format!("{}...", t.iter().collect::<String>().trim_end())
+    }
+    /// Section title with a short dim explanation after it; returns the next row's y.
+    fn heading(&self, x: f32, y: f32, title: &str, hint: &str) -> f32 {
+        let r = self.text(Pos2::new(x, y + 18.0), title, 14.0, ACCENT);
+        self.text(Pos2::new(r.right() + 10.0, y + 17.0), hint, 12.0, DIM);
+        y + 30.0
+    }
+    /// A non-clickable marker the size of a button: which device is in use.
+    fn badge(&self, x: f32, y: f32, label: &str) -> f32 {
+        let galley = self.p.layout_no_wrap(label.to_string(), FontId::proportional(13.0), TEXT);
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(galley.size().x + 34.0, 30.0));
+        self.p.rect_filled(r, 15.0, ACCENT.gamma_multiply(0.18));
+        self.p.circle_filled(Pos2::new(r.left() + 13.0, r.center().y), 4.0, ACCENT);
+        self.p.text(Pos2::new(r.left() + 23.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), ACCENT);
+        r.right() + 8.0
+    }
     fn toggle(&mut self, x: f32, y: f32, label: &str, on: bool, a: Action) -> f32 {
         let galley = self.p.layout_no_wrap(label.to_string(), FontId::proportional(13.0), TEXT);
         let w = galley.size().x + 24.0;
@@ -416,30 +484,17 @@ impl App {
         let mut fr = Frame { p: &painter, hits: Vec::new(), knobs: Vec::new(), sliders: Vec::new(), hsliders: Vec::new() };
         let s = self.s.clone();
 
-        // sidebar with presets
-        painter.rect_filled(Rect::from_min_size(full.min, Vec2::new(SIDE_W, full.height())), 0.0, SURFACE);
-        fr.text(full.min + Vec2::new(16.0, 40.0), "Presets", 18.0, TEXT);
-        let mut y = full.top() + 56.0;
-        for (i, p) in self.presets.iter().enumerate().skip(self.scroll) {
-            if y + 44.0 > full.bottom() { break; }
-            let r = Rect::from_min_size(Pos2::new(full.left(), y), Vec2::new(SIDE_W, 44.0));
-            let active = i == s.preset_index;
-            if active { painter.rect_filled(r, 0.0, TRACK); }
-            fr.text(Pos2::new(16.0, y + 22.0), &p.name, 14.0, if active { ACCENT } else { TEXT });
-            fr.text(Pos2::new(16.0, y + 39.0), &format!("{} · {}", if p.built_in { "Built-in" } else { "User" }, if p.parametric { "Parametric" } else { "Graphic" }), 11.0, DIM);
-            fr.hits.push((r, Action::Preset(i)));
-            y += 44.0;
-        }
-
         // top bar
-        let x0 = full.left() + SIDE_W + 16.0;
+        let x0 = full.left() + 16.0;
         let w = full.right() - 16.0 - x0;
         let pc = Pos2::new(x0 + 20.0, full.top() + 34.0);
         let pcol = if s.enabled { ACCENT } else { DIM };
         painter.add(Shape::line(arc(pc, 14.0, -60.0, 300.0), Stroke::new(3.5, pcol)));
         painter.line_segment([pc - Vec2::new(0.0, 18.0), pc - Vec2::new(0.0, 4.0)], Stroke::new(3.5, pcol));
         fr.hits.push((Rect::from_center_size(pc, Vec2::splat(40.0)), Action::Power));
-        fr.text(Pos2::new(x0 + 56.0, full.top() + 40.0), &format!("{}{}", s.current.name, if s.modified { " *" } else { "" }), 22.0, TEXT);
+        // The preset name opens the Presets page, as on Android (MainScreen's top bar).
+        let tr = fr.text(Pos2::new(x0 + 56.0, full.top() + 40.0), &format!("{}{}", s.current.name, if s.modified { " *" } else { "" }), 22.0, TEXT);
+        fr.hits.push((Rect::from_min_max(tr.min, Pos2::new(tr.right().max(x0 + 320.0), full.top() + 66.0)), Action::Picker));
         let mode = if s.current.parametric { format!("Parametric · {} bands", s.current.bands.len()) } else { format!("Graphic · {} bands", s.layout().len()) };
         let status = if self.shot.is_some() { String::new() } else { format!(" · {}", self.audio_status()) };
         fr.text(Pos2::new(x0 + 56.0, full.top() + 60.0), &format!("{mode}{status}"), 12.0, DIM);
@@ -596,22 +651,44 @@ impl App {
             fr.toggle(c3, y + 4.0, "Reset to defaults", false, Action::ResetCompr);
         } else if self.tab == 3 {
             // Devices (Android DevicesScreen): the bound preset loads when that output becomes active.
+            // Two lists, each with one active device marked by a badge: where the sound goes
+            // (Output) and, on Windows, where Power EQ picks it up (Input).
             let active = self.audio.as_ref().map(|a| a.target.clone()).unwrap_or_default();
-            let mut y = fr.section(x0, gr.bottom() + 46.0, "Devices");
-            fr.text(Pos2::new(x0, y + 14.0), &format!("Now playing through: {}", if active.is_empty() { "-".into() } else { self.label(&active) }), 13.0, ACCENT);
-            y += 26.0;
+            let col = x0 + w - 380.0; // the buttons' column
+            let mut y = fr.heading(x0, gr.bottom() + 46.0, "Output", "where you hear the sound");
             let mut ids: Vec<String> = self.outputs.iter().map(|o| o.0.clone()).collect();
             ids.extend(self.bindings.keys().filter(|k| !ids.contains(k)).cloned().collect::<Vec<_>>());
             for id in ids {
                 let connected = self.outputs.iter().any(|o| o.0 == id);
                 let on = id == active;
-                fr.text(Pos2::new(x0, y + 18.0), &format!("{}{}", self.label(&id), if connected { "" } else { "  (not connected)" }), 14.0, if on { ACCENT } else { TEXT });
-                fr.text(Pos2::new(x0, y + 35.0), self.bindings.get(&id).map(String::as_str).unwrap_or("No preset assigned"), 12.0, DIM);
-                let mut bx = x0 + w - 380.0;
-                if connected && !on && self.audio.is_ok() { bx = fr.toggle(bx, y + 6.0, "Play here", false, Action::PlayOn(id.clone())); } else { bx += 92.0; }
+                fr.text(Pos2::new(x0, y + 18.0), &fr.fit(&self.label(&id), 14.0, col - x0 - 12.0), 14.0, if on { ACCENT } else if connected { TEXT } else { DIM });
+                let sub = match (self.bindings.get(&id), connected) {
+                    (Some(p), true) => format!("Preset: {p}"),
+                    (Some(p), false) => format!("Not connected · Preset: {p}"),
+                    (None, true) => "No preset assigned".into(),
+                    (None, false) => "Not connected".into(),
+                };
+                fr.text(Pos2::new(x0, y + 35.0), &sub, 12.0, DIM);
+                let mut bx = if on {
+                    fr.badge(col, y + 6.0, "Playing")
+                } else if connected && self.audio.is_ok() {
+                    fr.toggle(col, y + 6.0, "Play here", false, Action::PlayOn(id.clone()))
+                } else { col + 92.0 };
+                bx = bx.max(col + 92.0);
                 bx = fr.toggle(bx, y + 6.0, "Assign current preset", false, Action::Bind(id.clone()));
                 if self.bindings.contains_key(&id) { fr.toggle(bx, y + 6.0, "Clear", false, Action::Unbind(id.clone())); }
                 y += 46.0;
+            }
+            if !self.inputs.is_empty() {
+                let source = self.audio.as_ref().map(|a| a.source.clone()).unwrap_or_default();
+                let mut y = fr.heading(x0, y + 12.0, "Input", "where Power EQ picks up the sound apps play");
+                for (id, label) in self.inputs.clone() {
+                    let on = id == source;
+                    fr.text(Pos2::new(x0, y + 22.0), &fr.fit(&label, 14.0, col - x0 - 12.0), 14.0, if on { ACCENT } else { TEXT });
+                    if on { fr.badge(col, y + 4.0, "Listening"); }
+                    else if self.audio.is_ok() { fr.toggle(col, y + 4.0, "Listen here", false, Action::ListenTo(id)); }
+                    y += 38.0;
+                }
             }
         } else {
             fr.section(x0, gr.bottom() + 46.0, "Reverb");
@@ -619,14 +696,8 @@ impl App {
         }
 
         // ---------- input ----------
-        let (pressed, down, pos, scroll) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.smooth_scroll_delta.y));
+        let (pressed, down, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
         let (pressed, down) = if self.naming.is_some() { (false, false) } else { (pressed, down) };
-        if let Some(p) = pos {
-            if p.x < SIDE_W && scroll.abs() > 0.5 {
-                let max = self.presets.len().saturating_sub(10);
-                self.scroll = if scroll < 0.0 { (self.scroll + 1).min(max) } else { self.scroll.saturating_sub(1) };
-            }
-        }
         let Frame { hits, knobs, sliders, hsliders, .. } = fr;
         if pressed {
             if let Some(p) = pos {
@@ -747,16 +818,108 @@ impl App {
         if self.polled_at.elapsed() >= Duration::from_secs(1) {
             self.polled_at = Instant::now();
             if let Some(id) = self.audio.as_mut().ok().and_then(|a| a.poll()) { self.outputs = audio::outputs(); self.on_device(&id); }
-            if self.tab == 3 { self.outputs = audio::outputs(); }
+            if self.tab == 3 { self.outputs = audio::outputs(); self.inputs = audio::inputs(); }
         }
         if self.dirty && self.shot.is_none() && self.saved_at.elapsed() >= Duration::from_secs(1) { self.save_state(); }
+    }
+
+    /// The Presets page (Android PresetsScreen): back arrow and title, a search box, filter chips
+    /// (User, Built-in, Graphic, Parametric) and the list. Picking a preset, the back arrow or
+    /// Escape returns to the equalizer; Enter picks the first match.
+    fn presets_page(&mut self, ui: &mut egui::Ui) {
+        let Some(mut pk) = self.picker.take() else { return };
+        ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
+        let (mut pick, mut keep, mut delete) = (None, true, None);
+
+        // top bar
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+            let c = r.center();
+            let col = if resp.hovered() { ACCENT } else { TEXT };
+            ui.painter().add(Shape::line(vec![c + Vec2::new(4.0, -8.0), c + Vec2::new(-4.0, 0.0), c + Vec2::new(4.0, 8.0)], Stroke::new(2.5, col)));
+            if resp.clicked() { keep = false; }
+            ui.label(egui::RichText::new("Presets").size(20.0).color(TEXT));
+        });
+
+        // search
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut pk.query).hint_text("Search").font(FontId::proportional(15.0))
+                .margin(egui::Margin::symmetric(10, 8)).background_color(SURFACE).desired_width(ui.available_width() - 12.0));
+            if !pk.focused { r.request_focus(); pk.focused = true; }
+        });
+
+        // filter chips
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (i, label) in ["User", "Built-in", "Graphic", "Parametric"].into_iter().enumerate() {
+                let on = pk.filters[i];
+                let chip = egui::Button::new(egui::RichText::new(label).size(13.0).color(if on { Color32::BLACK } else { TEXT }))
+                    .fill(if on { ACCENT } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, if on { ACCENT } else { Color32::from_white_alpha(80) }))
+                    .corner_radius(6.0).min_size(Vec2::new(0.0, 30.0));
+                if ui.add(chip).clicked() { pk.filters[i] = !on; }
+            }
+        });
+
+        let q = pk.query.trim().to_lowercase();
+        let f = pk.filters;
+        let items: Vec<usize> = (0..self.presets.len()).filter(|&i| {
+            let p = &self.presets[i];
+            (if p.built_in { f[1] } else { f[0] }) && (if p.parametric { f[3] } else { f[2] })
+                && (q.is_empty() || p.name.to_lowercase().contains(&q))
+        }).collect();
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) { pick = items.first().copied(); }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) { keep = false; }
+
+        // list: name, then "kind · type · assigned: devices", divided rows
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let w = ui.available_width();
+            for &i in &items {
+                let p = &self.presets[i];
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::click());
+                if resp.hovered() { ui.painter().rect_filled(r, 0.0, SURFACE); }
+                let on = i == self.s.preset_index;
+                let kind = if p.built_in { "Built-in" } else { "User" };
+                let ty = if p.parametric { format!("Parametric · {} bands", p.bands.len()) } else { "Graphic".into() };
+                let bound: Vec<String> = self.bindings.iter().filter(|(_, n)| **n == p.name).map(|(id, _)| self.label(id)).collect();
+                let sub = if bound.is_empty() { format!("{kind} · {ty}") } else { format!("{kind} · {ty} · assigned: {}", bound.join(", ")) };
+                ui.painter().text(r.left_top() + Vec2::new(16.0, 8.0), Align2::LEFT_TOP, &p.name, FontId::proportional(15.0), if on { ACCENT } else { TEXT });
+                ui.painter().text(r.left_top() + Vec2::new(16.0, 30.0), Align2::LEFT_TOP, sub, FontId::proportional(11.0), DIM);
+                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, TRACK));
+                // User presets can be deleted here: the first click asks, the second deletes.
+                if !p.built_in {
+                    let asking = pk.confirm == Some(i);
+                    let (label, col) = if asking { ("Delete? Click again", DANGER) } else { ("Delete", TEXT) };
+                    let galley_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), col).size().x;
+                    let br = Rect::from_min_size(Pos2::new(r.right() - galley_w - 40.0, r.center().y - 15.0), Vec2::new(galley_w + 24.0, 30.0));
+                    // Painted and hit-tested in place, so the row keeps its height.
+                    let br_resp = ui.interact(br, ui.scope_id().with(("preset-delete", i)), Sense::click());
+                    let edge = if asking { DANGER } else if br_resp.hovered() { ACCENT } else { Color32::from_white_alpha(80) };
+                    ui.painter().rect_stroke(br, 6.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                    ui.painter().text(br.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), col);
+                    if br_resp.clicked() { if asking { delete = Some(i); } else { pk.confirm = Some(i); } }
+                }
+                if resp.clicked() { pick = Some(i); }
+            }
+        });
+
+        if let Some(i) = delete { self.delete_preset(i); pk.confirm = None; }
+        if let Some(i) = pick { self.act(Action::Preset(i)); keep = false; }
+        if keep { self.picker = Some(pk); }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if QUIT.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
         if SHOW.swap(false, Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
-        self.paint(ui);
+        if self.picker.is_some() { self.presets_page(ui); } else { self.paint(ui); }
         self.sync_audio();
 
         if let Some(mut name) = self.naming.take() {
@@ -808,10 +971,11 @@ fn main() {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let shot = arg("--screenshot").map(PathBuf::from);
     let output = arg("--output");
+    let input = arg("--input");
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1120.0, 760.0])
-        .with_min_inner_size([900.0, 700.0])
+        .with_inner_size([880.0, 760.0])
+        .with_min_inner_size([650.0, 700.0])
         .with_title("Power EQ")
         .with_app_id("power-eq") // matches power-eq.desktop, so the desktop shows its icon
         .with_icon(Arc::new(egui::IconData { rgba: tray::icon_rgba(64), width: 64, height: 64 }));
@@ -834,7 +998,7 @@ fn main() {
     }
     if shot.is_none() && !single_instance() { return; }
     let background = shot.is_none();
-    let app = Arc::new(Mutex::new(App::new(shot, output)));
+    let app = Arc::new(Mutex::new(App::new(shot, output, input)));
     let ticker = background.then(|| {
         let app = app.clone();
         std::thread::spawn(move || while !QUIT.load(Ordering::SeqCst) {

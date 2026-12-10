@@ -31,6 +31,8 @@ try {
     Say "Installing to $Dir"
     New-Item -ItemType Directory $Dir -Force | Out-Null
     Copy-Item "$tmp\power-eq.exe", "$tmp\power-eq.ico" $Dir -Force
+    # The uninstaller lives next to the program, so Settings > Apps can run it.
+    Invoke-WebRequest "https://raw.githubusercontent.com/$Repo/main/uninstall.ps1" -OutFile (Join-Path $Dir 'uninstall.ps1') -UseBasicParsing
 } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -51,6 +53,21 @@ if (($userPath -split ';') -notcontains $Dir) {
     Say "Added $Dir to your PATH (open a new terminal to use 'power-eq')"
 }
 
+# Settings > Apps > Installed apps: list Power EQ with an Uninstall button (per user, no admin).
+$version = try { (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing).tag_name.TrimStart('v') } catch { '' }
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PowerEQ'
+New-Item $key -Force | Out-Null
+$size = [int]((Get-ChildItem $Dir | Measure-Object Length -Sum).Sum / 1KB)
+$uninstall = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Dir\uninstall.ps1`""
+@{
+    DisplayName = 'Power EQ'; DisplayIcon = (Join-Path $Dir 'power-eq.ico'); InstallLocation = $Dir
+    UninstallString = "$uninstall -FromSettings"; QuietUninstallString = $uninstall
+    URLInfoAbout = "https://github.com/$Repo"; HelpLink = "https://github.com/$Repo"
+}.GetEnumerator() | ForEach-Object { Set-ItemProperty $key $_.Key $_.Value }
+if ($version) { Set-ItemProperty $key DisplayVersion $version }
+foreach ($n in 'NoModify', 'NoRepair') { New-ItemProperty $key $n -Value 1 -PropertyType DWord -Force | Out-Null }
+New-ItemProperty $key EstimatedSize -Value $size -PropertyType DWord -Force | Out-Null
+
 # Power EQ needs VB-Audio Virtual Cable; it's a driver, so it isn't installed from here.
 if (-not (Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like '*VB-Audio*' })) {
     Write-Host ''
@@ -62,4 +79,4 @@ if (-not (Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like '*VB-
 
 Say 'Starting Power EQ'
 Start-Process $Exe
-Say 'Done. Power EQ is in the Start menu and the notification area.'
+Say 'Done. Power EQ is in the Start menu and the notification area. Uninstall it from Settings > Apps.'

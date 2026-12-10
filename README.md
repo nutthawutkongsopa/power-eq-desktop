@@ -19,13 +19,28 @@ This installs for your user, with no sudo, into `~/.local/bin/power-eq` (so `pow
 ```
 irm https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/install.ps1 | iex
 ```
-This installs for your user, with no admin, into `%LOCALAPPDATA%\Programs\Power EQ`. It adds a Start-menu shortcut and puts the folder on your PATH (`power-eq` works in a new terminal), then starts Power EQ. You also need [VB-Audio Virtual Cable](https://vb-audio.com/Cable/); the script tells you if it's missing.
+This installs for your user, with no admin, into `%LOCALAPPDATA%\Programs\Power EQ`. It adds a Start-menu shortcut and an entry in Settings > Apps, and puts the folder on your PATH (`power-eq` works in a new terminal), then starts Power EQ. You also need [VB-Audio Virtual Cable](https://vb-audio.com/Cable/); the script tells you if it's missing.
 
 Run the same command again to update.
 
+## Uninstall
+**Windows:** Settings > Apps > Installed apps > **Power EQ** > Uninstall. (Installs made before this option existed get it the next time you run the install command.) Or from PowerShell, as below.
+
+**Linux:**
+```
+curl -fsSL https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/uninstall.sh | bash
+```
+**Windows (PowerShell):**
+```
+irm https://raw.githubusercontent.com/nutthawutkongsopa/power-eq-desktop/main/uninstall.ps1 | iex
+```
+This stops Power EQ, then removes what the installer added: the program, the app-menu or Start-menu entry, the icon, and on Windows the PATH entry and the Settings > Apps entry. Your settings and presets are kept, in case you reinstall. To remove them too, add `--purge` on Linux (`... | bash -s -- --purge`) or `-Purge` on Windows (`& ([scriptblock]::Create((irm <url>))) -Purge`). `--dry-run` / `-DryRun` only lists what would be removed.
+
+On Windows, if **CABLE Input** is still your default playback device, switch it back to your speakers or headphones, or you'll hear nothing. VB-Audio Virtual Cable stays installed; remove it with its own setup if you don't need it.
+
 ## How audio is routed
 - **Linux (PipeWire or PulseAudio):** on start, Power EQ creates a "Power EQ" output and makes it the default. It processes that audio and plays it on the output that was the default before. On exit, it puts the old default back. If the process is killed, a watchdog does the same within about 1 second. Needs `pactl`, `parec` and `pacat` (pipewire-pulse or pulseaudio-utils).
-- **Windows:** install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as the default playback device. Power EQ reads from CABLE Output and plays on your real device. That's the default device if it isn't CABLE, otherwise the first other device; choose one with `--output`. CABLE and the output must run at the same sample rate.
+- **Windows:** install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as the default playback device. Power EQ reads from CABLE Output and plays on your real device. That's the default device if it isn't CABLE, otherwise the first other device; choose one with `--output`. With more than one cable it listens to the CABLE Output that pairs with your default playback device; pick another input under **Devices → Input** or with `--input`. The input and the output must run at the same sample rate.
 
 ## Using it
 ![Volume tab](docs/volume.png)
@@ -41,6 +56,7 @@ Run the same command again to update.
 cargo run --release                          # run the equalizer (or show the window of the running one)
 cargo run --release -- --quit                # stop the running one
 cargo run --release -- --output Headphones   # play to the device whose name contains "Headphones"
+cargo run --release -- --input "CABLE Output (2-"  # Windows: listen to this capture device
 cargo run -- --screenshot shot.png           # no audio: draw ~120 frames, save a picture, exit
 cargo test                                   # curve + processor tests (a sine through the EQ)
 ```
